@@ -1,0 +1,1116 @@
+// ==UserScript==
+// @name         J&T Express - Preencher OA (Cadastro LM)
+// @namespace    jt-express-cadastro-lm
+// @version      1.0.0
+// @description  Busca o motorista pelo CPF na Base do Feishu e preenche o formulário da OA (MEI/TAC). Você sempre confere e clica em Enviar manualmente.
+// @author       Robert Wallace
+// @match        https://oa.jtexpress.com.cn/*
+// @grant        GM_xmlhttpRequest
+// @grant        GM_setValue
+// @grant        GM_getValue
+// @grant        unsafeWindow
+// @connect      open.feishu.cn
+// @connect      brasilapi.com.br
+// @connect      receitaws.com.br
+// @require      https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js
+// @run-at       document-idle
+// ==/UserScript==
+
+(function () {
+  'use strict';
+
+  // ======================================================================
+  // 1) CONFIGURAÇÃO — é aqui que você ajusta os dados da sua conta Feishu
+  // ======================================================================
+  const CONFIG = {
+    feishu: {
+      // App ID do seu app (Open Platform > Credentials & Basic Info)
+      appId: 'SEU_APP_ID_AQUI',
+      // App Secret do mesmo lugar (clique no olhinho para revelar). NUNCA compartilhe este arquivo depois de preencher.
+      appSecret: 'SEU_APP_SECRET_AQUI',
+
+      // Se sua Base abre por um link direto (https://xxxx.feishu.cn/base/XXXX?table=...),
+      // cole aqui o trecho depois de /base/ e antes do "?". Se sua Base abre por um link
+      // de WIKI (https://xxxx.feishu.cn/wiki/XXXX?table=...), deixe isto em branco ('')
+      // e preencha wikiNodeToken abaixo — o script resolve o appToken sozinho.
+      appToken: '',
+
+      // Só preencher se você usa link de Wiki: é o trecho depois de
+      // /wiki/ e antes do "?" na URL da sua Base.
+      // exemplo: https://suaempresa.feishu.cn/wiki/XXXXXXXXXXXXXXXXXXXXXXXXX?table=...
+      //                                            ^^^^^^^^^^^^^^^^^^^^^^^^^
+      wikiNodeToken: 'SEU_WIKI_NODE_TOKEN_AQUI',
+
+      // table_id da tabela com os cadastros (o "tbl..." que vem depois de ?table= na mesma URL)
+      tableId: 'SEU_TABLE_ID_AQUI',
+    },
+
+    // Nome EXATO da coluna de CPF na sua Base (confira maiúsculas/acentos)
+    cpfFieldName: 'CPF',
+
+    // Valores fixos que a OA sempre pede, independente do motorista (conforme o manual)
+    valoresFixos: {
+      tipoServico: 'Last Mile',
+      pais: 'Brasil',
+      estado: 'SP',
+      cidade: 'São Paulo',
+      codigoMunicipio: '35503',
+      tipoPagamento: 'PIX',
+      tipoConta: 'Corrente',
+      matrizRegional: 'SP',
+    },
+
+    // Regra do manual: CNPJ do MEI só pode ser aprovado com um desses CNAEs
+    // (principal ou secundário). Ajustar aqui se a regra mudar.
+    cnaesAceitos: ['5320202', '4930201'],
+
+    // workflowid de cada formulário na URL do Portal OA — usado para saber qual
+    // mapa de campos aplicar. Se a J&T mudar o processo, atualize aqui.
+    workflowIds: {
+      MEI: '1814029', // 01-Cadastro Fornecedor (PJ)
+      TAC: '1814030', // 02-Cadastro de Fornecedor (PF/TAC)
+    },
+  };
+
+  // ======================================================================
+  // 2) MAPA: coluna da sua Base -> chave interna do script
+  //    Ajuste o texto à direita (' ') para bater com o nome real da coluna.
+  //    Use o botão "Ver colunas da Base" no painel para conferir os nomes reais.
+  // ======================================================================
+  // Confirmado com "Ver colunas da Base" — a Base só guarda isto. Banco, agência,
+  // conta, endereço, data de nascimento etc. NÃO existem como coluna: sempre foram
+  // pensados pra serem lidos direto dos documentos anexados (ver ATTACHMENT_FIELD_MAP).
+  const DATA_FIELD_MAP = {
+    nomeCompleto: 'Nome completo do motorista',
+    cpf: 'CPF',
+    cnpj: 'CNPJ',
+    baseHub: 'Base/Hub',
+    telefone: 'Telefone',
+    email: 'E-mail do motorista',
+    tipoPix: 'Tipo Pix',
+    chavePix: 'Pix',
+  };
+
+  // ======================================================================
+  // 3) MAPA: chave interna -> texto EXATO do rótulo no formulário da OA
+  //    Estes já vêm preenchidos com os textos reais dos formulários do manual.
+  //    Se algum não bater, use o botão "Mapear campos do formulário".
+  // ======================================================================
+  const FORM_FIELD_MAP_TAC = { // 02 - Cadastro de Fornecedor (PF/TAC)
+    nomeCompleto: 'Nome Completo',
+    cpf: 'CPF (apenas números)',
+    dataNascimento: 'Data de Nascimento',
+    estado: 'Estado',
+    pis: 'PIS (apenas números)',
+    endereco: 'Endereço c/ número',
+    bairro: 'Bairro',
+    cep: 'CEP (apenas números)',
+    email: 'E-mail de Contato',
+    telefone: 'DDD/Telefone',
+    banco: 'Banco',
+    agencia: 'Agência sem dígito',
+    contaCorrente: 'Conta corrente | Dígito (apenas números)',
+    tipoConta: 'Tipo de Conta',
+    tipoPix: 'Tipo do Pix',
+    chavePix: 'Chave pix',
+    tipoServico: 'Tipos de serviços ou materiais',
+    pais: 'País',
+    cidade: 'Cidade',
+    codigoMunicipio: 'Codigo Município',
+    tipoPagamento: 'Tipo de Pagamento',
+  };
+
+  const FORM_FIELD_MAP_MEI = { // 01 - Cadastro Fornecedor (PJ)
+    razaoSocial: 'Razão Social (Nome Oficial)',
+    cnpj: 'CNPJ/ CPF',
+    nomeFantasia: 'Nome fantasia',
+    endereco: 'Endereço da empresa',
+    bairro: 'Bairro',
+    cep: 'CEP (apenas números)',
+    email: 'E-mail de Contato',
+    telefone: 'DDD/Telefone',
+    banco: 'banco',
+    agencia: 'Agência sem dígito',
+    contaCorrente: 'Conta corrente | Dígito (apenas números)',
+    tipoConta: 'Tipo de Conta',
+    tipoPix: 'Tipo do Pix',
+    chavePix: 'Chave pix',
+    tipoServico: 'Tipos de serviços ou materiais',
+    pais: 'País',
+    cidade: 'Cidade',
+    codigoMunicipio: 'Codigo Município',
+    estado: 'Estado',
+    tipoPagamento: 'Tipo de Pagamento',
+    inscricaoMunicipal: 'Inscrição Municipal',
+    inscricaoEstadual: 'Inscrição Estadual',
+    matrizRegional: 'Matriz/ Regional do solicitante',
+  };
+
+  // ======================================================================
+  // 3b) MAPA DE ANEXOS: coluna de anexo na Base -> chave interna,
+  //     e chave interna -> rótulo do campo de upload no formulário da OA.
+  //     AJUSTAR os nomes das colunas da Base conforme onde você guarda os
+  //     documentos do motorista (use "Ver colunas da Base" para conferir).
+  // ======================================================================
+  const ATTACHMENT_FIELD_MAP = {
+    documentoMotorista: 'Documento do motorista',
+    comprovanteResidencia: 'Comprovante de residência',
+    comprovantePisOuMei: 'Comprovante Pis / inscrição MEI',
+    comprovanteBancario: 'Comprovante bancário',
+  };
+
+  // Tentativa de anexar automaticamente nos campos de upload do formulário.
+  // Deixado como está, mas sem garantia: o Portal OA (Weaver) parece usar upload
+  // via AJAX assim que o arquivo é escolhido (não um <input type=file> comum ligado
+  // ao formulário), então isso pode simplesmente não pegar. Se não funcionar, use
+  // os botões de documento do painel pra abrir e anexar manualmente — mais
+  // confiável enquanto não confirmamos como esse upload funciona de verdade.
+  const ATTACHMENT_FORM_MAP_TAC = {
+    // "anexoFotoESocial" é tratado como caso especial em preencherFormulario:
+    // junta Documento do motorista (CNH) + Comprovante PIS num só envio, porque
+    // no formulário os dois vão pro mesmo campo "Anexo foto e-social".
+    anexoFotoESocial: 'Anexo foto e-social',
+    comprovanteBancario: 'Anexar comprovante de conta bancária',
+  };
+
+  const ATTACHMENT_FORM_MAP_MEI = {
+    // Só foi encontrado 1 campo de upload no formulário PJ (não um por documento) —
+    // por isso automático fica arriscado aqui. Use os botões "Ver documento" no painel.
+  };
+
+  // Esses campos não são caixa de texto de verdade — são um combobox React/Ant
+  // Design (o valor real fica num <input type="hidden">, e a caixa visível
+  // precisa ser clicada pra abrir a lista e clicar na opção certa). Setar o
+  // valor direto (mesmo via WfForm) não funciona neles.
+  const CAMPOS_COMBOBOX = new Set(['banco', 'tipoConta', 'tipoPix', 'estado', 'tipoPagamento', 'matrizRegional']);
+
+  // Rótulos cujo valor precisa de DUAS caixas (mesma ideia do DDD/Telefone).
+  // Pra "contaCorrente", a Base/OCR fornece dois valores separados (conta e dígito),
+  // em vez de um só valor pra dividir.
+  const CAMPOS_DUAS_CAIXAS = new Set(['telefone', 'contaCorrente']);
+
+  // ======================================================================
+  // 4) FEISHU: autenticação + busca do motorista pelo CPF
+  // ======================================================================
+  function gmRequest(details) {
+    return new Promise((resolve, reject) => {
+      GM_xmlhttpRequest({
+        ...details,
+        onload: (res) => resolve(res),
+        onerror: (err) => reject(err),
+        ontimeout: () => reject(new Error('timeout')),
+      });
+    });
+  }
+
+  async function getTenantAccessToken() {
+    const cached = GM_getValue('feishu_token_cache', null);
+    if (cached) {
+      const parsed = JSON.parse(cached);
+      if (parsed.expiresAt - Date.now() > 5 * 60 * 1000) {
+        return parsed.token;
+      }
+    }
+
+    const res = await gmRequest({
+      method: 'POST',
+      url: 'https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal',
+      headers: { 'Content-Type': 'application/json' },
+      data: JSON.stringify({
+        app_id: CONFIG.feishu.appId,
+        app_secret: CONFIG.feishu.appSecret,
+      }),
+    });
+
+    const body = JSON.parse(res.responseText);
+    if (body.code !== 0) {
+      throw new Error(`Falha ao autenticar no Feishu: ${body.msg} (code ${body.code})`);
+    }
+
+    GM_setValue('feishu_token_cache', JSON.stringify({
+      token: body.tenant_access_token,
+      expiresAt: Date.now() + body.expire * 1000,
+    }));
+
+    return body.tenant_access_token;
+  }
+
+  // Se a Base é aberta por um link de Wiki, o app_token real precisa ser
+  // resolvido a partir do node_token da Wiki. O resultado é guardado em cache
+  // (não muda depois de resolvido uma vez).
+  async function getAppToken() {
+    if (CONFIG.feishu.appToken) return CONFIG.feishu.appToken;
+    if (!CONFIG.feishu.wikiNodeToken) {
+      throw new Error('Configure appToken ou wikiNodeToken em CONFIG.feishu.');
+    }
+
+    const chaveCache = 'feishu_wiki_appToken_' + CONFIG.feishu.wikiNodeToken;
+    const cache = GM_getValue(chaveCache, null);
+    if (cache) return cache;
+
+    const token = await getTenantAccessToken();
+    const url = `https://open.feishu.cn/open-apis/wiki/v2/spaces/get_node?token=${encodeURIComponent(CONFIG.feishu.wikiNodeToken)}`;
+    const res = await gmRequest({
+      method: 'GET',
+      url,
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    const body = JSON.parse(res.responseText);
+    if (body.code !== 0) {
+      throw new Error(`Erro ao resolver o link da Wiki: ${body.msg} (code ${body.code})`);
+    }
+
+    const node = body.data.node;
+    if (node.obj_type !== 'bitable') {
+      throw new Error(`O link da Wiki não aponta para uma Base (tipo encontrado: ${node.obj_type})`);
+    }
+
+    GM_setValue(chaveCache, node.obj_token);
+    return node.obj_token;
+  }
+
+  function apenasDigitos(str) {
+    return (str || '').replace(/\D/g, '');
+  }
+
+  // Quando o Tipo Pix é telefone, a chave precisa ir com "+55" colado na
+  // frente do DDD, tudo junto (ex: "+5511957171810"), não só o número puro.
+  function normalizarChavePix(chavePix, tipoPix) {
+    if (!chavePix) return chavePix;
+    const tipoNormalizado = normalizarTexto(tipoPix || '');
+    const ehTelefone = tipoNormalizado.includes('telefone') || tipoNormalizado.includes('celular');
+    if (!ehTelefone) return chavePix;
+
+    const digitos = apenasDigitos(chavePix);
+    const comDdi = digitos.startsWith('55') && digitos.length >= 12 ? digitos : `55${digitos}`;
+    return `+${comDdi}`;
+  }
+
+  async function buscarMotoristaPorCpf(cpf) {
+    const token = await getTenantAccessToken();
+    const appToken = await getAppToken();
+    const cpfLimpo = apenasDigitos(cpf);
+    const url = `https://open.feishu.cn/open-apis/bitable/v1/apps/${appToken}/tables/${CONFIG.feishu.tableId}/records/search`;
+
+    const res = await gmRequest({
+      method: 'POST',
+      url,
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      data: JSON.stringify({
+        filter: {
+          conjunction: 'and',
+          conditions: [
+            {
+              field_name: CONFIG.cpfFieldName,
+              operator: 'is',
+              value: [cpfLimpo],
+            },
+          ],
+        },
+      }),
+    });
+
+    const body = JSON.parse(res.responseText);
+    if (body.code !== 0) {
+      throw new Error(`Erro ao buscar na Base: ${body.msg} (code ${body.code})`);
+    }
+
+    const items = body.data.items || [];
+    if (items.length === 0) return null;
+
+    // Se houver mais de um resultado (CPF duplicado na planilha), pega o mais recente
+    const record = items[items.length - 1];
+    const fields = record.fields;
+
+    const valorTexto = (v) => {
+      if (v == null) return '';
+      if (typeof v === 'string') return v;
+      if (Array.isArray(v)) return v.map((x) => (x && x.text) || x).join(' ');
+      if (typeof v === 'object' && 'text' in v) return v.text;
+      return String(v);
+    };
+
+    const dados = {};
+    for (const [chave, colunaBase] of Object.entries(DATA_FIELD_MAP)) {
+      dados[chave] = valorTexto(fields[colunaBase]);
+    }
+
+    // Anexos (PDF/imagem) ficam em formato diferente: array de {file_token, name, type, size}
+    const anexos = {};
+    for (const [chave, colunaBase] of Object.entries(ATTACHMENT_FIELD_MAP)) {
+      const bruto = fields[colunaBase];
+      if (Array.isArray(bruto) && bruto.length && bruto[0] && bruto[0].file_token) {
+        anexos[chave] = bruto;
+      }
+    }
+
+    return { dados, anexos };
+  }
+
+  // Consulta pública de dados do CNPJ (BrasilAPI espelha os dados da Receita Federal,
+  // sem precisar de captcha) — é o que você já faz manualmente no site da Receita.
+  // Preenche Razão Social, Nome Fantasia, Endereço, Bairro e CEP automaticamente,
+  // e já confere se o CNAE é um dos aceitos pelo manual (5320-2/02 ou 4930-2/01).
+  async function buscarDadosCnpj(cnpj) {
+    const cnpjLimpo = apenasDigitos(cnpj);
+    if (!cnpjLimpo) return null;
+
+    const res = await gmRequest({
+      method: 'GET',
+      url: `https://brasilapi.com.br/api/cnpj/v1/${cnpjLimpo}`,
+    });
+
+    if (res.status !== 200) {
+      throw new Error(`Não foi possível consultar o CNPJ (status ${res.status}). Confira se o CNPJ está correto.`);
+    }
+
+    const body = JSON.parse(res.responseText);
+
+    const codigosCnae = [body.cnae_fiscal, ...(body.cnaes_secundarios || []).map((c) => c.codigo)]
+      .filter(Boolean).map((c) => String(c));
+    const cnaeAceito = codigosCnae.some((c) => CONFIG.cnaesAceitos.includes(c));
+
+    const resultado = {
+      razaoSocial: body.razao_social || '',
+      // Muitos MEIs não têm Nome Fantasia registrado — usa a Razão Social como
+      // reserva pra não deixar o campo em branco.
+      nomeFantasia: body.nome_fantasia || body.razao_social || '',
+      endereco: [body.logradouro, body.numero].filter(Boolean).join(', '),
+      bairroSimples: body.bairro || '',
+      municipio: body.municipio || '',
+      cep: body.cep || '',
+      situacaoCadastral: body.descricao_situacao_cadastral || '',
+      cnaePrincipal: body.cnae_fiscal_descricao || '',
+      cnaeAceito,
+    };
+
+    // A BrasilAPI às vezes não tem logradouro/número/CEP pra determinados CNPJs
+    // (mesmo a Receita tendo) — tenta uma segunda fonte pra completar o que faltar.
+    if (!resultado.endereco || !resultado.cep) {
+      try {
+        const reforco = await buscarDadosCnpjReceitaWs(cnpjLimpo);
+        if (!resultado.endereco && reforco.endereco) resultado.endereco = reforco.endereco;
+        if (!resultado.bairroSimples && reforco.bairro) resultado.bairroSimples = reforco.bairro;
+        if (!resultado.municipio && reforco.municipio) resultado.municipio = reforco.municipio;
+        if (!resultado.cep && reforco.cep) resultado.cep = reforco.cep;
+      } catch (e) {
+        console.warn('Reforço via ReceitaWS também falhou:', e.message);
+      }
+    }
+
+    // Campo Bairro do formulário é usado também pra guardar município + UF fixo (SP)
+    resultado.bairro = [resultado.bairroSimples, resultado.municipio, 'SP'].filter(Boolean).join(', ');
+
+    return resultado;
+  }
+
+  // Segunda fonte de dados do CNPJ (reforço quando a BrasilAPI não traz
+  // logradouro/número/CEP). Mesma ideia da consulta manual no site da Receita.
+  async function buscarDadosCnpjReceitaWs(cnpjLimpo) {
+    const res = await gmRequest({
+      method: 'GET',
+      url: `https://receitaws.com.br/v1/cnpj/${cnpjLimpo}`,
+    });
+    const body = JSON.parse(res.responseText);
+    if (body.status === 'ERROR') {
+      throw new Error(body.message || 'Erro ao consultar CNPJ na ReceitaWS.');
+    }
+    return {
+      endereco: [body.logradouro, body.numero].filter(Boolean).join(', '),
+      bairro: body.bairro || '',
+      municipio: body.municipio || '',
+      cep: body.cep || '',
+    };
+  }
+
+  // Baixa o conteúdo binário de um anexo da Base (attachment/imagem/pdf)
+  async function baixarAnexo(fileToken) {
+    const token = await getTenantAccessToken();
+    const url = `https://open.feishu.cn/open-apis/drive/v1/medias/${fileToken}/download`;
+    return new Promise((resolve, reject) => {
+      GM_xmlhttpRequest({
+        method: 'GET',
+        url,
+        headers: { Authorization: `Bearer ${token}` },
+        responseType: 'blob',
+        onload: (res) => {
+          if (res.status === 200) resolve(res.response);
+          else reject(new Error(`Falha ao baixar anexo (status ${res.status}) — pode faltar permissão de leitura de arquivos no app.`));
+        },
+        onerror: () => reject(new Error('Erro de rede ao baixar anexo.')),
+      });
+    });
+  }
+
+  // Abre um documento da Base numa nova aba, pra você ler e copiar os dados
+  // (banco, endereço, data de nascimento...) que não existem como coluna na Base.
+  // Abre a aba em branco ANTES de baixar o arquivo (ainda dentro do clique do usuário)
+  // e só depois troca o conteúdo — assim o navegador não bloqueia como pop-up.
+  async function abrirAnexo(arquivo) {
+    const novaAba = window.open('', '_blank');
+    try {
+      const blob = await baixarAnexo(arquivo.file_token);
+      const url = URL.createObjectURL(blob);
+      if (novaAba) novaAba.location.href = url;
+    } catch (e) {
+      if (novaAba) novaAba.close();
+      alert('Erro ao abrir documento "' + (arquivo.name || '') + '": ' + e.message);
+    }
+  }
+
+  // ======================================================================
+  // 4b) LEITURA DO COMPROVANTE BANCÁRIO — extrai banco/agência/conta+dígito.
+  //     Só funciona pra imagem (foto/print); se vier em PDF, abre numa aba
+  //     pra você copiar à mão (mais seguro que arriscar OCR ruim num PDF).
+  // ======================================================================
+  const NOMES_BANCOS_CONHECIDOS = [
+    'nubank', 'itau', 'itaú', 'bradesco', 'santander', 'banco do brasil', 'caixa',
+    'inter', 'c6', 'sicoob', 'sicredi', 'original', 'safra', 'btg', 'banco pan',
+    'neon', 'picpay', 'mercado pago', 'stone', 'unicred', 'via credi',
+  ];
+
+  function ehArquivoPdf(arquivo) {
+    const nome = (arquivo.name || '').toLowerCase();
+    const tipo = (arquivo.type || '').toLowerCase();
+    return nome.endsWith('.pdf') || tipo.includes('pdf');
+  }
+
+  function extrairDadosBancariosDoTexto(texto) {
+    const normalizado = normalizarTexto(texto);
+    const resultado = {};
+
+    const banco = NOMES_BANCOS_CONHECIDOS.find((nome) => normalizado.includes(normalizarTexto(nome)));
+    if (banco) resultado.banco = banco;
+
+    // Aceita "Agência"/"Agencia" completo OU a abreviação "Ag" (comum em comprovantes).
+    const agMatch = texto.match(/\bag(?:[êe]ncia)?\b[.:\s]*([\d][\d.\-]{0,6}\d|\d)/i);
+    if (agMatch) resultado.agencia = apenasDigitos(agMatch[1]);
+
+    // Aceita "Conta"/"Conta corrente" completo OU a abreviação "Cc"/"C/C".
+    const contaMatch = texto.match(/(?:\bc\s*\/?\s*c\b|\bconta(?:\s*corrente)?\b)[.:\s]*([\d][\d.\-]{1,14}\d)/i);
+    if (contaMatch) {
+      // Regra do Robert: pega o número inteiro da conta e remove o último dígito,
+      // que é o dígito verificador (vai numa caixa separada no formulário).
+      const digitos = apenasDigitos(contaMatch[1]);
+      if (digitos.length >= 2) {
+        resultado.contaCorrente = digitos.slice(0, -1);
+        resultado.digitoConta = digitos.slice(-1);
+      }
+    }
+
+    return resultado;
+  }
+
+  // Baixa e roda o OCR num anexo (usado pelo comprovante bancário, CNH e PIS).
+  // Em PDF nem tenta OCR — abre numa aba pra você copiar à mão.
+  async function lerImagemOcr(arquivo) {
+    if (ehArquivoPdf(arquivo)) {
+      abrirAnexo(arquivo);
+      return { motivo: 'pdf' };
+    }
+    try {
+      const blob = await baixarAnexo(arquivo.file_token);
+      const { data: { text } } = await Tesseract.recognize(blob, 'por');
+      return { texto: text, motivo: null };
+    } catch (e) {
+      console.warn(`Falha no OCR de "${arquivo.name || 'documento'}":`, e);
+      return { motivo: 'erro', erro: e.message };
+    }
+  }
+
+  // Lê o comprovante bancário (se existir e for imagem) e devolve o que
+  // conseguiu extrair. Em PDF, abre o arquivo numa aba e devolve vazio.
+  async function lerComprovanteBancario(anexos, aoAtualizarStatus) {
+    const arquivo = anexos && anexos.comprovanteBancario && anexos.comprovanteBancario[0];
+    if (!arquivo) return { extraido: {}, motivo: null };
+    if (aoAtualizarStatus) aoAtualizarStatus('Lendo comprovante bancário (OCR)...');
+    const leitura = await lerImagemOcr(arquivo);
+    if (leitura.motivo) return { extraido: {}, motivo: leitura.motivo, erro: leitura.erro };
+    return { extraido: extrairDadosBancariosDoTexto(leitura.texto), motivo: null, textoBruto: leitura.texto };
+  }
+
+  // Baixa os arquivos de um anexo e injeta no campo de upload (input type=file) correspondente
+  async function anexarArquivosNoCampo(rotulo, arquivos, usados, rotulosCache, camposCache) {
+    if (!arquivos || arquivos.length === 0) return { ok: false, motivo: 'sem arquivos na Base' };
+
+    // Aqui SIM queremos um input tipo "file" — só excluímos "hidden", ao contrário
+    // da busca padrão (que evita pegar campos de upload por engano).
+    const candidatos = encontrarCamposDoRotulo(rotulo, usados, 1, ['hidden'], rotulosCache, camposCache);
+    const campo = candidatos.find((c) => c.type === 'file');
+    if (!campo) {
+      return { ok: false, motivo: 'campo de upload não encontrado' };
+    }
+
+    const dt = new DataTransfer();
+    for (const arq of arquivos) {
+      try {
+        const blob = await baixarAnexo(arq.file_token);
+        dt.items.add(new File([blob], arq.name || 'documento', { type: blob.type || arq.type || 'application/octet-stream' }));
+      } catch (e) {
+        console.warn('Falha ao baixar anexo', arq.name, e);
+      }
+    }
+    if (dt.files.length === 0) return { ok: false, motivo: 'nenhum arquivo baixado com sucesso' };
+
+    campo.files = dt.files;
+    campo.dispatchEvent(new Event('change', { bubbles: true }));
+    campo.dispatchEvent(new Event('input', { bubbles: true }));
+    usados.add(campo);
+    return { ok: true, quantidade: dt.files.length };
+  }
+
+  // ======================================================================
+  // 5) PREENCHIMENTO DO FORMULÁRIO — casa rótulo do formulário com o input
+  // ======================================================================
+  function normalizarTexto(txt) {
+    return (txt || '')
+      .normalize('NFD').replace(/[̀-ͯ]/g, '') // remove acentos
+      .toLowerCase()
+      .replace(/[*:|]/g, ' ')
+      .replace(/\s*\/\s*/g, '/') // "Matriz/ Regional" e "Matriz /Regional" viram "matriz/regional"
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  // offsetParent é null para elementos com display:none (ou dentro de um ancestral
+  // com display:none) — pega tanto input type=hidden quanto seções inteiras
+  // escondidas por CSS (ex: uma versão mobile/duplicada do formulário).
+  function estaVisivel(el) {
+    return el.offsetParent !== null;
+  }
+
+  // Compara "mesma linha" comparando FAIXAS verticais, não só o topo. Rótulos
+  // longos (ex: "Tipos de serviços ou materiais", "Matriz/ Regional do
+  // solicitante") quebram em várias linhas quando a coluna é estreita, ficando
+  // bem mais altos que a caixinha ao lado — só comparar o topo (±25px) fazia
+  // esses dois campos específicos nunca serem encontrados. Agora basta o centro
+  // de um cair dentro da faixa vertical do outro (com uma folga).
+  function mesmaLinha(rectRotulo, rectCandidato) {
+    const folga = 10;
+    const centroRotulo = (rectRotulo.top + rectRotulo.bottom) / 2;
+    const centroCandidato = (rectCandidato.top + rectCandidato.bottom) / 2;
+    return (centroCandidato >= rectRotulo.top - folga && centroCandidato <= rectRotulo.bottom + folga)
+      || (centroRotulo >= rectCandidato.top - folga && centroRotulo <= rectCandidato.bottom + folga);
+  }
+
+  // Varre o body UMA VEZ e guarda rótulo+texto normalizado já prontos. Sem
+  // isso, cada um dos ~20 campos do formulário refazia essa varredura inteira
+  // (o Weaver tem milhares de elementos numa tabela dessas) — era o maior
+  // gargalo de velocidade no "Preencher formulário". `preencherFormulario`
+  // monta essa lista uma vez e reaproveita em todas as buscas de campo.
+  function coletarRotulosDoFormulario() {
+    return Array.from(document.querySelectorAll('body *'))
+      .filter((el) => el.children.length <= 2 && estaVisivel(el))
+      .map((el) => ({ el, texto: normalizarTexto(el.textContent) }))
+      .filter((r) => r.texto);
+  }
+
+  // Acha o(s) input/select/textarea de um rótulo pela POSIÇÃO VISUAL na tela —
+  // não pela ordem no HTML. Descobrimos que o Weaver não organiza os campos no
+  // HTML na mesma ordem em que aparecem visualmente (por isso a versão anterior,
+  // que "andava pra frente" no documento, achava campo errado ou não achava nada
+  // pra alguns campos). Agora: acha o rótulo, e pega o(s) campo(s) livre(s) mais
+  // próximo(s) à direita dele, na mesma linha (mesma altura na tela).
+  // `minimo=2` serve para rótulos como "DDD/Telefone" que têm duas caixas.
+  // `rotulosCache`/`camposCache` são opcionais — se não vierem, busca ao vivo
+  // (usado só por chamadas avulsas fora de preencherFormulario).
+  function encontrarCamposDoRotulo(rotulo, usados, minimo = 1, tiposExcluidos = ['hidden', 'file'], rotulosCache, camposCache) {
+    const alvo = normalizarTexto(rotulo);
+    const candidatosRotulo = rotulosCache || coletarRotulosDoFormulario();
+    const todosOsCampos = camposCache || Array.from(document.querySelectorAll('input, select, textarea'));
+
+    for (const { el: labelEl, texto } of candidatosRotulo) {
+      if (texto !== alvo && !(texto.startsWith(alvo) && texto.length - alvo.length <= 3)) continue;
+
+      const rectRotulo = labelEl.getBoundingClientRect();
+      const achados = todosOsCampos
+        .filter((c) => !usados.has(c) && !tiposExcluidos.includes(c.type) && estaVisivel(c)
+          && c.id !== 'requestname' && !c.closest('#jt-autofill-painel'))
+        .map((c) => ({ c, r: c.getBoundingClientRect() }))
+        .filter(({ r }) => mesmaLinha(rectRotulo, r) && r.left >= rectRotulo.left - 5)
+        .sort((a, b) => (a.r.left - rectRotulo.right) - (b.r.left - rectRotulo.right))
+        .slice(0, minimo)
+        .map((x) => x.c);
+
+      if (achados.length >= minimo) return achados;
+    }
+    return [];
+  }
+
+  function encontrarInputPeloRotulo(rotulo, usados, rotulosCache, camposCache) {
+    return encontrarCamposDoRotulo(rotulo, usados, 1, undefined, rotulosCache, camposCache)[0] || null;
+  }
+
+  async function esperar(ms) {
+    return new Promise((r) => setTimeout(r, ms));
+  }
+
+  // Mesma lógica geométrica de encontrarCamposDoRotulo, mas procurando a CAIXA
+  // VISÍVEL do combobox (role="combobox", ex: .ant-select-selection) em vez de
+  // um input/select/textarea — porque nesses campos o input de verdade é hidden.
+  function encontrarComboboxDoRotulo(rotulo, usados, rotulosCache, comboboxCache) {
+    const alvo = normalizarTexto(rotulo);
+    const candidatosRotulo = rotulosCache || coletarRotulosDoFormulario();
+    const todosOsCombobox = comboboxCache || Array.from(document.querySelectorAll('[role="combobox"], .ant-select-selection'));
+
+    for (const { el: labelEl, texto } of candidatosRotulo) {
+      if (texto !== alvo && !(texto.startsWith(alvo) && texto.length - alvo.length <= 3)) continue;
+
+      const rectRotulo = labelEl.getBoundingClientRect();
+      const achado = todosOsCombobox
+        .filter((c) => !usados.has(c) && estaVisivel(c))
+        .map((c) => ({ c, r: c.getBoundingClientRect() }))
+        .filter(({ r }) => mesmaLinha(rectRotulo, r) && r.left >= rectRotulo.left - 5)
+        .sort((a, b) => (a.r.left - rectRotulo.right) - (b.r.left - rectRotulo.right))[0];
+
+      if (achado) return achado.c;
+    }
+    return null;
+  }
+
+  // Clica no combobox pra abrir a lista, acha a opção cujo texto bate com o
+  // valor desejado (ex: "PIX" bate com "45 - PIX") e clica nela.
+  async function selecionarOpcaoCombobox(combobox, valorDesejado) {
+    const alvo = normalizarTexto(valorDesejado);
+
+    combobox.focus();
+    combobox.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
+    combobox.click();
+    await esperar(200);
+
+    const opcoes = Array.from(document.querySelectorAll('.ant-select-dropdown-menu-item, li[role="menuitem"]'))
+      .filter((li) => estaVisivel(li));
+
+    const opcao = opcoes.find((li) => {
+      const t = normalizarTexto(li.textContent || li.getAttribute('title') || '');
+      return t === alvo || t.includes(alvo);
+    });
+
+    if (!opcao) {
+      document.body.click(); // fecha o dropdown pra não atrapalhar o próximo campo
+      return false;
+    }
+
+    opcao.click();
+    await esperar(150);
+    return true;
+  }
+
+  async function definirValorNativo(campo, valor) {
+    if (!valor) return false;
+
+    // Este Portal OA roda no motor Weaver — os campos (id="fieldNNNNNN") têm uma
+    // validação própria que IGNORA mudanças feitas direto no DOM. O Weaver expõe
+    // uma API global (WfForm.changeFieldValue) feita exatamente pra scripts externos
+    // mudarem valores respeitando essa validação — é o caminho certo aqui.
+    //
+    // IMPORTANTE: Tampermonkey roda o script num "mundo" JS isolado da página por
+    // segurança — window.WfForm daqui NÃO é o WfForm de verdade da página (fica
+    // sempre undefined). Precisa usar unsafeWindow pra pegar o objeto real da página.
+    const wf = typeof unsafeWindow !== 'undefined' ? unsafeWindow.WfForm : window.WfForm;
+    if (wf && typeof wf.changeFieldValue === 'function' && campo.id) {
+      try {
+        wf.changeFieldValue(campo.id, { value: valor });
+        await esperar(80);
+        const atual = document.getElementById(campo.id);
+        if (atual && String(atual.value) === String(valor)) return true;
+        console.warn(`WfForm.changeFieldValue não confirmou. Campo: ${campo.id} | Esperado: "${valor}" | Ficou: "${atual ? atual.value : '(campo sumiu)'}"`);
+      } catch (e) {
+        console.warn(`WfForm.changeFieldValue deu erro no campo ${campo.id}:`, e);
+      }
+    } else {
+      console.warn(`WfForm não encontrado na página (unsafeWindow.WfForm) para o campo ${campo.id}.`);
+    }
+
+    // Fallback (só roda se não houver WfForm nesta página, ex. formulário fora do Weaver)
+    if (campo.tagName === 'SELECT') {
+      const alvo = normalizarTexto(valor);
+      const opcao = Array.from(campo.options).find((o) => normalizarTexto(o.text) === alvo || normalizarTexto(o.text).includes(alvo));
+      if (!opcao) return false;
+      campo.value = opcao.value;
+      campo.dispatchEvent(new Event('change', { bubbles: true }));
+      return true;
+    }
+
+    const proto = campo.tagName === 'TEXTAREA' ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
+    const setter = Object.getOwnPropertyDescriptor(proto, 'value').set;
+    setter.call(campo, valor);
+    campo.dispatchEvent(new Event('input', { bubbles: true }));
+    campo.dispatchEvent(new Event('change', { bubbles: true }));
+    campo.dispatchEvent(new Event('blur', { bubbles: true }));
+
+    if (campo.value !== valor) {
+      console.warn(`Valor não "pegou". Esperado: "${valor}" | Ficou: "${campo.value}" | HTML: ${campo.outerHTML.slice(0, 400)}`);
+      return false;
+    }
+    return true;
+  }
+
+  // Print fixo do código do município (IBGE) que precisa ir no campo de
+  // Comentários/assinatura, igual pra TAC e MEI. Cole aqui o data URI da imagem
+  // (ex: "data:image/png;base64,iVBORw0KG...") quando o Robert mandar o print.
+  const IMAGEM_CODIGO_MUNICIPIO_BASE64 = 'data:image/png;base64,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';
+  // O campo de Comentários é um editor de texto rico (CKEditor, dentro de um
+  // iframe) — não dá pra "digitar" nele como um input comum. Usa a própria API
+  // do CKEditor (via unsafeWindow, mesmo motivo do WfForm) pra inserir a imagem.
+  function colarImagemNoComentario(dataUriBase64) {
+    if (!dataUriBase64) {
+      console.warn('IMAGEM_CODIGO_MUNICIPIO_BASE64 ainda não foi configurada.');
+      return false;
+    }
+    const CK = typeof unsafeWindow !== 'undefined' ? unsafeWindow.CKEDITOR : window.CKEDITOR;
+    if (!CK || !CK.instances) {
+      console.warn('CKEDITOR não encontrado nesta página (unsafeWindow.CKEDITOR).');
+      return false;
+    }
+    const nomes = Object.keys(CK.instances);
+    if (nomes.length === 0) {
+      console.warn('Nenhum editor CKEditor ativo encontrado.');
+      return false;
+    }
+    // Se houver mais de um editor na página, pega o primeiro — ajustar aqui se
+    // precisar mirar um campo específico (ex: CK.instances['fieldXXXXXX']).
+    const editor = CK.instances[nomes[0]];
+    editor.insertHtml(`<img src="${dataUriBase64}" style="max-width:100%;">`);
+    return true;
+  }
+
+  function detectarTipoFormulario() {
+    const url = window.location.href;
+    if (url.includes(`workflowid=${CONFIG.workflowIds.MEI}`)) return 'MEI';
+    if (url.includes(`workflowid=${CONFIG.workflowIds.TAC}`)) return 'TAC';
+
+    // Reforço, caso o workflowid mude e não tenha sido atualizado no CONFIG
+    const texto = normalizarTexto(document.body.innerText.slice(0, 3000));
+    if (texto.includes('cadastro de fornecedor (pf/tac)') || texto.includes('cadastro fornecedor pf tac')) return 'TAC';
+    if (texto.includes('cadastro fornecedor (pj)') || texto.includes('cadastro de fornecedor (pj)')) return 'MEI';
+    return null;
+  }
+
+  async function preencherFormulario(dados, anexos, aoAtualizarStatus) {
+    const tipo = detectarTipoFormulario();
+    if (!tipo) {
+      alert('Não consegui identificar se essa página é o formulário MEI (PJ) ou TAC (PF). Confirme se está na tela certa do Portal OA.');
+      return { preenchidos: [], naoEncontrados: [] };
+    }
+
+    const mapa = tipo === 'TAC' ? FORM_FIELD_MAP_TAC : FORM_FIELD_MAP_MEI;
+    const mapaAnexos = tipo === 'TAC' ? ATTACHMENT_FORM_MAP_TAC : ATTACHMENT_FORM_MAP_MEI;
+    const valores = { ...dados, ...CONFIG.valoresFixos };
+
+    const usados = new Set();
+    const preenchidos = [];
+    const naoEncontrados = [];
+
+    // Monta os índices de rótulos/campos/comboboxes UMA VEZ e reaproveita em
+    // toda busca abaixo — evita ~20 varreduras completas do DOM (uma por
+    // campo), que era o maior gargalo de velocidade do preenchimento.
+    const rotulosCache = coletarRotulosDoFormulario();
+    const camposCache = Array.from(document.querySelectorAll('input, select, textarea'));
+    const comboboxCache = Array.from(document.querySelectorAll('[role="combobox"], .ant-select-selection'));
+
+    // Caso especial: "DDD/Telefone" costuma ser DUAS caixas (DDD e número), não uma só.
+    if (mapa.telefone && valores.telefone) {
+      const camposTelefone = encontrarCamposDoRotulo(mapa.telefone, usados, 2, undefined, rotulosCache, camposCache);
+      const numeros = apenasDigitos(valores.telefone);
+      if (camposTelefone.length >= 2 && numeros) {
+        const ok1 = await definirValorNativo(camposTelefone[0], numeros.slice(0, 2));
+        const ok2 = await definirValorNativo(camposTelefone[1], numeros.slice(2));
+        if (ok1) usados.add(camposTelefone[0]);
+        if (ok2) usados.add(camposTelefone[1]);
+        if (ok1 && ok2) preenchidos.push(`${mapa.telefone} (DDD + número)`);
+        else naoEncontrados.push(`${mapa.telefone} (falhou ao separar DDD/número)`);
+      } else {
+        // Só achou 1 campo (ou nenhum) — tenta o comportamento simples como fallback
+        const campo = encontrarInputPeloRotulo(mapa.telefone, usados, rotulosCache, camposCache);
+        if (campo && await definirValorNativo(campo, valores.telefone)) {
+          usados.add(campo);
+          preenchidos.push(mapa.telefone);
+        } else {
+          naoEncontrados.push(mapa.telefone);
+        }
+      }
+    }
+
+    // Caso especial: no formulário MEI, "Conta corrente | Dígito (apenas números)"
+    // é UMA ÚNICA caixa (confirmado no HTML real: só existe o input field1132331) —
+    // conta e dígito colados, sem traço, porque o rótulo pede "apenas números".
+    // Se algum formulário tiver de fato duas caixas separadas, o primeiro if cobre isso.
+    if (mapa.contaCorrente && (valores.contaCorrente || valores.digitoConta)) {
+      const camposConta = encontrarCamposDoRotulo(mapa.contaCorrente, usados, 2, undefined, rotulosCache, camposCache);
+      if (camposConta.length >= 2) {
+        const ok1 = await definirValorNativo(camposConta[0], valores.contaCorrente || '');
+        const ok2 = await definirValorNativo(camposConta[1], valores.digitoConta || '');
+        if (ok1) usados.add(camposConta[0]);
+        if (ok2) usados.add(camposConta[1]);
+        if (ok1 && ok2) preenchidos.push(`${mapa.contaCorrente} (conta + dígito)`);
+        else naoEncontrados.push(`${mapa.contaCorrente} (falhou ao separar conta/dígito)`);
+      } else {
+        const campo = encontrarInputPeloRotulo(mapa.contaCorrente, usados, rotulosCache, camposCache);
+        const valorJunto = (valores.contaCorrente || '') + (valores.digitoConta || '');
+        if (campo && valorJunto && await definirValorNativo(campo, valorJunto)) {
+          usados.add(campo);
+          preenchidos.push(mapa.contaCorrente);
+        } else {
+          naoEncontrados.push(mapa.contaCorrente);
+        }
+      }
+    }
+
+    for (const [chave, rotulo] of Object.entries(mapa)) {
+      if (CAMPOS_DUAS_CAIXAS.has(chave)) continue; // já tratado acima (telefone/contaCorrente)
+      const valor = valores[chave];
+      if (!valor) continue;
+
+      if (CAMPOS_COMBOBOX.has(chave)) {
+        const combo = encontrarComboboxDoRotulo(rotulo, usados, rotulosCache, comboboxCache);
+        if (!combo) {
+          naoEncontrados.push(rotulo);
+          continue;
+        }
+        const ok = await selecionarOpcaoCombobox(combo, valor);
+        usados.add(combo);
+        if (ok) preenchidos.push(rotulo);
+        else naoEncontrados.push(`${rotulo} (opção "${valor}" não encontrada na lista)`);
+        continue;
+      }
+
+      const campo = encontrarInputPeloRotulo(rotulo, usados, rotulosCache, camposCache);
+      if (!campo) {
+        naoEncontrados.push(rotulo);
+        continue;
+      }
+      const ok = await definirValorNativo(campo, valor);
+      if (ok) {
+        usados.add(campo);
+        preenchidos.push(rotulo);
+      } else {
+        naoEncontrados.push(rotulo);
+      }
+    }
+
+    for (const [chave, rotulo] of Object.entries(mapaAnexos)) {
+      let arquivos = anexos && anexos[chave];
+      if (chave === 'anexoFotoESocial') {
+        // CNH + comprovante PIS juntos, no mesmo campo de upload
+        arquivos = [...((anexos && anexos.documentoMotorista) || []), ...((anexos && anexos.comprovantePisOuMei) || [])];
+      }
+      if (!arquivos || arquivos.length === 0) continue;
+      if (aoAtualizarStatus) aoAtualizarStatus(`Anexando "${rotulo}"...`);
+      const resultado = await anexarArquivosNoCampo(rotulo, arquivos, usados, rotulosCache, camposCache);
+      if (resultado.ok) preenchidos.push(`${rotulo} (${resultado.quantidade} arquivo(s))`);
+      else naoEncontrados.push(`${rotulo} (${resultado.motivo})`);
+    }
+
+    return { tipo, preenchidos, naoEncontrados };
+  }
+
+  // ======================================================================
+  // 6) PAINEL FLUTUANTE
+  // ======================================================================
+  let dadosAtuais = null;
+  let anexosAtuais = null;
+
+  // Cor do padrão J&T Express (vermelho/branco)
+  const COR_VERMELHO = '#c8102e';
+
+  // Estilo compartilhado dos botões secundários (documentos, colar print) —
+  // mesma paleta clara do resto do painel, só muda a cor da borda/texto.
+  const ESTILO_BOTAO_SECUNDARIO = (cor) => `display:block; width:100%; margin-top:6px; padding:7px;
+    border:1px solid ${cor}; border-radius:6px; background:#fff; color:${cor}; font-size:12.5px; cursor:pointer;`;
+
+  function criarPainel() {
+    const painel = document.createElement('div');
+    painel.id = 'jt-autofill-painel';
+    painel.style.cssText = `
+      position: fixed; top: 80px; right: 20px; width: 290px; z-index: 2147483647;
+      background: #fff; color: #24292f; font: 13px/1.45 -apple-system, Segoe UI, Arial, sans-serif;
+      border-radius: 8px; box-shadow: 0 4px 18px rgba(0,0,0,.18); overflow: hidden;
+      border: 1px solid #e2e2e2;
+    `;
+    painel.innerHTML = `
+      <div id="jt-header" style="display:flex; align-items:center; justify-content:space-between;
+        background:${COR_VERMELHO}; color:#fff; padding:9px 12px; cursor:pointer; user-select:none;">
+        <div style="display:flex; align-items:center; gap:8px;">
+          <span style="display:inline-flex; align-items:center; justify-content:center; width:20px; height:20px;
+            border-radius:50%; background:#fff; color:${COR_VERMELHO}; font:800 8px/1 Arial;">J&T</span>
+          <strong style="font-size:13px; font-weight:600;">Preencher OA — Cadastro LM</strong>
+        </div>
+        <button id="jt-minimizar" title="Minimizar" style="background:transparent; border:0; color:#fff; font-size:15px; font-weight:700; cursor:pointer; line-height:1; width:18px;">&minus;</button>
+      </div>
+      <div id="jt-corpo" style="padding:12px;">
+        <input id="jt-cpf" placeholder="CPF do motorista" style="width:100%; box-sizing:border-box; padding:7px 8px; border-radius:6px; border:1px solid #d0d0d0; margin-bottom:8px; font-size:13px;">
+        <button id="jt-buscar" style="width:100%; padding:8px; border:0; border-radius:6px; background:${COR_VERMELHO}; color:#fff; font-weight:600; font-size:13px; cursor:pointer;">Buscar na Base</button>
+        <div id="jt-status" style="min-height:16px; font-size:12px; color:#666; margin-top:8px;"></div>
+        <div id="jt-preview" style="display:none; background:#f7f7f8; border:1px solid #ececec; border-radius:6px; padding:9px; margin-top:6px; max-height:170px; overflow:auto; font-size:12px; line-height:1.6;"></div>
+        <button id="jt-preencher" style="width:100%; padding:8px; margin-top:8px; border:0; border-radius:6px; background:#1a7d3a; color:#fff; font-weight:600; font-size:13px; cursor:pointer; display:none;">Preencher formulário</button>
+        <hr style="border:0; border-top:1px solid #ececec; margin:12px 0 10px;">
+        <button id="jt-imagem-comentario" style="${ESTILO_BOTAO_SECUNDARIO(COR_VERMELHO)}">Colar print do Código Município</button>
+      </div>
+    `;
+    document.body.appendChild(painel);
+
+    const corpo = painel.querySelector('#jt-corpo');
+    const btnMinimizar = painel.querySelector('#jt-minimizar');
+
+    // Lembra se o painel estava minimizado — não precisa reabrir toda vez
+    // que a página recarrega (o que acontece toda hora nesse fluxo).
+    const CHAVE_MINIMIZADO = 'jt_painel_minimizado';
+    if (GM_getValue(CHAVE_MINIMIZADO, false)) {
+      corpo.style.display = 'none';
+      btnMinimizar.innerHTML = '&plus;';
+    }
+    painel.querySelector('#jt-header').onclick = () => {
+      const minimizado = corpo.style.display === 'none';
+      corpo.style.display = minimizado ? 'block' : 'none';
+      btnMinimizar.innerHTML = minimizado ? '&minus;' : '&plus;';
+      GM_setValue(CHAVE_MINIMIZADO, !minimizado);
+    };
+
+    const status = (msg, cor = '#666') => {
+      const el = document.getElementById('jt-status');
+      el.textContent = msg;
+      el.style.color = cor;
+    };
+
+    const campoCpf = document.getElementById('jt-cpf');
+    const btnBuscar = document.getElementById('jt-buscar');
+    campoCpf.focus();
+    campoCpf.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') btnBuscar.click();
+    });
+
+    btnBuscar.onclick = async () => {
+      const cpf = campoCpf.value;
+      if (!cpf) return status('Digite um CPF.', '#c8102e');
+      status('Buscando...');
+      btnBuscar.disabled = true;
+      btnBuscar.textContent = 'Buscando...';
+      try {
+        const resultado = await buscarMotoristaPorCpf(cpf);
+        if (!resultado) {
+          status('CPF não encontrado na Base.', '#c0392b');
+          document.getElementById('jt-preencher').style.display = 'none';
+          return;
+        }
+        const { dados, anexos } = resultado;
+        dados.chavePix = normalizarChavePix(dados.chavePix, dados.tipoPix);
+
+        let avisoCnae = '';
+        if (dados.cnpj) {
+          status('Encontrado na Base. Consultando CNPJ na Receita...');
+          try {
+            const cnpjInfo = await buscarDadosCnpj(dados.cnpj);
+            if (cnpjInfo) {
+              dados.razaoSocial = cnpjInfo.razaoSocial;
+              dados.nomeFantasia = cnpjInfo.nomeFantasia;
+              dados.endereco = cnpjInfo.endereco;
+              dados.bairro = cnpjInfo.bairro;
+              dados.cep = cnpjInfo.cep;
+              // Inscrição Municipal e Estadual: neste processo, sempre o próprio CNPJ.
+              dados.inscricaoMunicipal = dados.cnpj;
+              dados.inscricaoEstadual = dados.cnpj;
+              if (!cnpjInfo.endereco) {
+                console.warn('A Receita não retornou logradouro/número pra este CNPJ — "Endereço da empresa" ficará em branco.');
+              }
+              avisoCnae = cnpjInfo.cnaeAceito
+                ? `<div style="margin-top:6px; color:#1a7d3a;">CNAE aceito (${cnpjInfo.cnaePrincipal})</div>`
+                : `<div style="margin-top:6px; color:#c0392b; font-weight:600;">CNAE não é 5320-2/02 nem 4930-2/01 (${cnpjInfo.cnaePrincipal}) — não aprovar conforme o manual</div>`;
+              if (cnpjInfo.situacaoCadastral && cnpjInfo.situacaoCadastral.toUpperCase() !== 'ATIVA') {
+                avisoCnae += `<div style="margin-top:2px; color:#c0392b;">Situação cadastral: ${cnpjInfo.situacaoCadastral} (deveria ser ATIVA)</div>`;
+              }
+            }
+          } catch (e) {
+            avisoCnae = `<div style="margin-top:6px; color:#c0392b;">Não deu pra consultar o CNPJ: ${e.message}</div>`;
+          }
+        }
+
+        let avisoBancario = '';
+        const leituraBancaria = await lerComprovanteBancario(anexos, status);
+        if (leituraBancaria.motivo === 'pdf') {
+          avisoBancario = '<div style="margin-top:6px; color:#666;">Comprovante bancário é PDF — abri numa aba pra você copiar banco/agência/conta à mão.</div>';
+        } else if (leituraBancaria.motivo === 'erro') {
+          avisoBancario = `<div style="margin-top:6px; color:#c0392b;">Não deu pra ler o comprovante bancário: ${leituraBancaria.erro}</div>`;
+        } else if (Object.keys(leituraBancaria.extraido).length) {
+          Object.assign(dados, leituraBancaria.extraido);
+          avisoBancario = '<div style="margin-top:6px; color:#b45309;">Banco/agência/conta lidos do comprovante por OCR — confira antes de enviar, a leitura pode variar.</div>';
+        } else if (anexos.comprovanteBancario) {
+          avisoBancario = '<div style="margin-top:6px; color:#c0392b;">Não consegui ler nada útil no comprovante bancário — preencha manualmente (veja o texto bruto no console, F12).</div>';
+        }
+        if (leituraBancaria.textoBruto) {
+          console.log('Texto bruto lido do comprovante bancário (OCR):\n' + leituraBancaria.textoBruto);
+        }
+
+        dadosAtuais = dados;
+        anexosAtuais = anexos;
+        const preview = document.getElementById('jt-preview');
+        preview.style.display = 'block';
+
+        // 3 botões fixos, nessa ordem: comprovante de residência, CNH, PIS —
+        // cada um abre só o documento dele, rápido (aba já abre no clique).
+        const DOCUMENTOS_RAPIDOS = [
+          { chave: 'comprovanteResidencia', rotulo: 'Comprovante de residência' },
+          { chave: 'documentoMotorista', rotulo: 'CNH' },
+          { chave: 'comprovantePisOuMei', rotulo: 'PIS' },
+        ];
+        const botoesDocumentos = DOCUMENTOS_RAPIDOS
+          .filter(({ chave }) => anexos[chave] && anexos[chave].length)
+          .map(({ chave, rotulo }) => `<button class="jt-ver-doc" data-chave="${chave}"
+              style="${ESTILO_BOTAO_SECUNDARIO('#555')} margin-top:4px;">${rotulo}</button>`)
+          .join('');
+
+        preview.innerHTML = Object.entries(dados)
+          .filter(([, v]) => v)
+          .map(([k, v]) => `<div><b>${k}</b>: ${v}</div>`)
+          .join('') + avisoCnae + avisoBancario + (botoesDocumentos
+            ? `<div style="margin-top:8px;">${botoesDocumentos}</div>`
+            : '<div style="margin-top:6px; color:#b45309;">Nenhum documento anexado encontrado na Base.</div>');
+
+        preview.querySelectorAll('.jt-ver-doc').forEach((btn) => {
+          btn.onclick = () => abrirAnexo(anexosAtuais[btn.dataset.chave][0]);
+        });
+
+        status('Encontrado. Confira os dados acima antes de preencher.', '#1a7d3a');
+        document.getElementById('jt-preencher').style.display = 'block';
+      } catch (e) {
+        status('Erro: ' + e.message, '#c0392b');
+      } finally {
+        btnBuscar.disabled = false;
+        btnBuscar.textContent = 'Buscar na Base';
+      }
+    };
+
+    document.getElementById('jt-preencher').onclick = async () => {
+      if (!dadosAtuais) return;
+      status('Preenchendo...');
+      try {
+        const resultado = await preencherFormulario(dadosAtuais, anexosAtuais, (msg) => status(msg));
+        if (!resultado) return;
+        status(`Preenchidos: ${resultado.preenchidos.length} | Não encontrados: ${resultado.naoEncontrados.length}`,
+          resultado.naoEncontrados.length ? '#b45309' : '#1a7d3a');
+        if (resultado.naoEncontrados.length) {
+          console.warn('Campos/anexos não encontrados no formulário:', resultado.naoEncontrados);
+        }
+        alert(`Preenchimento feito: ${resultado.preenchidos.length} campo(s) preenchido(s), ${resultado.naoEncontrados.length} não encontrado(s) (veja o console). REVISE tudo antes de clicar em Enviar.`);
+        // Prévia e botões de documentos continuam visíveis de propósito —
+        // você ainda vai revisar e pode precisar reabrir CNH/comprovante
+        // antes de clicar em Enviar no Weaver. Limpa só ao buscar o próximo CPF.
+      } catch (e) {
+        console.error('Erro ao preencher:', e);
+        status('Erro ao preencher: ' + e.message, '#c0392b');
+        alert('Deu erro ao preencher: ' + e.message + ' (detalhes no console, F12)');
+      }
+    };
+
+    document.getElementById('jt-imagem-comentario').onclick = () => {
+      const ok = colarImagemNoComentario(IMAGEM_CODIGO_MUNICIPIO_BASE64);
+      status(ok ? 'Imagem colada nos Comentários.' : 'Não deu certo — veja o console (F12).', ok ? '#1a7d3a' : '#c0392b');
+    };
+
+  }
+
+  criarPainel();
+})();
