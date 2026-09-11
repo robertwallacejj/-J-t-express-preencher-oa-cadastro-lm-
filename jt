@@ -1,18 +1,21 @@
 // ==UserScript==
 // @name         J&T Express - Preencher OA (Cadastro LM)
 // @namespace    jt-express-cadastro-lm
-// @version      1.0.0
-// @description  Busca o motorista pelo CPF na Base do Feishu e preenche o formulário da OA (MEI/TAC). Você sempre confere e clica em Enviar manualmente.
+// @version      1.9.0
+// @description  Fluxo rápido: cola o CPF (com ou sem pontos) -> busca sozinho -> preenche o formulário e cola o Código Município sozinho (opção "automático" ligada por padrão). Você só REVISA e clica em Enviar. Busca do CPF aceita qualquer formatação. Link da planilha na tela ⚙️. CNPJ em 3 fontes.
 // @author       Robert Wallace
-// @match        https://oa.jtexpress.com.cn/*
+// @match        confidencia
 // @grant        GM_xmlhttpRequest
 // @grant        GM_setValue
 // @grant        GM_getValue
+// @grant        GM_deleteValue
 // @grant        unsafeWindow
 // @connect      open.feishu.cn
 // @connect      brasilapi.com.br
+// @connect      open.cnpja.com
 // @connect      receitaws.com.br
-// @require      https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js
+// @connect      cdn.jsdelivr.net
+// @require       confidencia
 // @run-at       document-idle
 // ==/UserScript==
 
@@ -20,29 +23,53 @@
   'use strict';
 
   // ======================================================================
-  // 1) CONFIGURAÇÃO — é aqui que você ajusta os dados da sua conta Feishu
+  // ÍNDICE — use Ctrl+F pra pular direto pra seção que você quer mexer:
+  //
+  //   1)  CONFIGURAÇÃO ............ dados da sua conta Feishu, valores fixos
+  //   2)  MAPA (coluna Base) ....... nome das colunas da sua Base do Feishu
+  //   3)  MAPA (rótulo formulário) . texto dos campos no Portal OA (TAC/MEI)
+  //   3b) MAPA DE ANEXOS ........... documentos/uploads
+  //   4)  FEISHU .................. login e busca do motorista pelo CPF
+  //   4b) LEITURA COMPROVANTE ...... OCR do comprovante bancário e de residência
+  //   4c) PDF -> IMAGEM ............ converte PDF em imagem antes de anexar no TAC
+  //   5)  PREENCHIMENTO ............ lógica que acha e preenche cada campo
+  //   6)  PAINEL FLUTUANTE ......... a caixinha vermelha que aparece na tela
+  //
+  //   Coisas comuns de precisar ajustar:
+  //   - Trocou algo na Base do Feishu (nome de coluna)? -> Seção 2
+  //   - Um rótulo do formulário mudou ou não bate? ------> Seção 3
+  //   - Um campo não está sendo preenchido? -------------> Seção 5
+  //     (abra o Console do navegador com F12 e clique em "Preencher
+  //     formulário" — os avisos de campo não encontrado aparecem lá)
+  // ======================================================================
+
+  // ======================================================================
+  // 1) CONFIGURAÇÃO — dados da conta Feishu e valores fixos
+  //
+  //   Para instalar num PC novo: cole este script no Tampermonkey e pronto.
+  //   A única coisa que muda de pessoa para pessoa é o LINK DA PLANILHA —
+  //   e isso se ajusta pela tela ⚙️ (engrenagem no painel), sem editar código.
+  //
+  //   O App Secret abaixo é uma SENHA (dá leitura à Base do Feishu). Se este
+  //   arquivo vazar para fora da equipe, gere um novo em Feishu Open Platform
+  //   > Credentials & Basic Info > App Secret > Reset.
   // ======================================================================
   const CONFIG = {
     feishu: {
-      // App ID do seu app (Open Platform > Credentials & Basic Info)
-      appId: 'SEU_APP_ID_AQUI',
-      // App Secret do mesmo lugar (clique no olhinho para revelar). NUNCA compartilhe este arquivo depois de preencher.
-      appSecret: 'SEU_APP_SECRET_AQUI',
+      // App ID do app "Cadastro JT Express" (Open Platform > Credentials & Basic Info)
+      appId: 'cli_aac8d61496b85cb0',
+      // App Secret do mesmo lugar (clique no olhinho para revelar).
+      appSecret:  confidencia
 
-      // Se sua Base abre por um link direto (https://xxxx.feishu.cn/base/XXXX?table=...),
-      // cole aqui o trecho depois de /base/ e antes do "?". Se sua Base abre por um link
-      // de WIKI (https://xxxx.feishu.cn/wiki/XXXX?table=...), deixe isto em branco ('')
-      // e preencha wikiNodeToken abaixo — o script resolve o appToken sozinho.
+      // Planilha PADRÃO. Cada pessoa que usa outra planilha (mesma estrutura de
+      // colunas) só cola a URL dela na tela ⚙️ — o script separa estes códigos
+      // sozinho. Link direto de Base (.../base/XXXX?table=...) -> appToken.
+      // Link de Wiki (.../wiki/XXXX?table=...) -> wikiNodeToken.
       appToken: '',
+      wikiNodeToken:  confidencia
 
-      // Só preencher se você usa link de Wiki: é o trecho depois de
-      // /wiki/ e antes do "?" na URL da sua Base.
-      // exemplo: https://suaempresa.feishu.cn/wiki/XXXXXXXXXXXXXXXXXXXXXXXXX?table=...
-      //                                            ^^^^^^^^^^^^^^^^^^^^^^^^^
-      wikiNodeToken: 'SEU_WIKI_NODE_TOKEN_AQUI',
-
-      // table_id da tabela com os cadastros (o "tbl..." que vem depois de ?table= na mesma URL)
-      tableId: 'SEU_TABLE_ID_AQUI',
+      // table_id da tabela com os cadastros (o "tbl..." depois de ?table= na URL).
+      tableId:  confidencia
     },
 
     // Nome EXATO da coluna de CPF na sua Base (confira maiúsculas/acentos)
@@ -50,7 +77,14 @@
 
     // Valores fixos que a OA sempre pede, independente do motorista (conforme o manual)
     valoresFixos: {
-      tipoServico: 'Last Mile',
+      // O campo "Tipos de serviços/materiais" já apareceu das duas formas no
+      // Portal (o formulário muda de vez em quando, sem aviso): às vezes é uma
+      // lista pra selecionar, às vezes é texto livre. O script (ver "Caso
+      // especial: Tipos de serviços/materiais" em preencherFormulario) testa
+      // achar a lista primeiro; se não achar, digita o texto livre. Ajuste os
+      // dois valores abaixo se a opção certa da lista ou o texto mudar.
+      tipoServico: 'Motorista/Entregador/Franquia', // valor usado se for uma lista
+      tipoServicoTextoLivre: 'Last Mile', // valor usado se for texto livre
       pais: 'Brasil',
       estado: 'SP',
       cidade: 'São Paulo',
@@ -67,10 +101,98 @@
     // workflowid de cada formulário na URL do Portal OA — usado para saber qual
     // mapa de campos aplicar. Se a J&T mudar o processo, atualize aqui.
     workflowIds: {
-      MEI: '1814029', // 01-Cadastro Fornecedor (PJ)
-      TAC: '1814030', // 02-Cadastro de Fornecedor (PF/TAC)
+      MEI: '1843523', // 01-Cadastro Fornecedor (PJ)
+      TAC: '1843524', // 02-Cadastro de Fornecedor (PF/TAC)
     },
   };
+
+  // ======================================================================
+  // 1b) CONFIGURAÇÃO LOCAL (por computador) — preenchida na tela ⚙️ do painel
+  //
+  //   Deixa cada pessoa apontar o script para a SUA planilha do Feishu (e, se
+  //   precisar, trocar App Secret / App ID / coluna de CPF) sem editar código.
+  //   O que é digitado na ⚙️ fica guardado no Tampermonkey do próprio
+  //   computador (GM_setValue) e é aplicado POR CIMA dos padrões do CONFIG.
+  // ======================================================================
+  const CHAVE_CONFIG_LOCAL = 'jt_config_local_v1';
+
+  // Cópia dos padrões de fábrica, pra conseguir "voltar ao padrão" quando a
+  // pessoa apaga um campo na tela ⚙️ (senão o valor antigo ficaria grudado
+  // na sessão atual).
+  const CONFIG_PADRAO = JSON.parse(JSON.stringify(CONFIG));
+
+  function lerConfigLocal() {
+    try {
+      return JSON.parse(GM_getValue(CHAVE_CONFIG_LOCAL, '{}')) || {};
+    } catch (e) {
+      return {};
+    }
+  }
+
+  function salvarConfigLocal(parcial) {
+    const novo = { ...lerConfigLocal(), ...parcial };
+    GM_setValue(CHAVE_CONFIG_LOCAL, JSON.stringify(novo));
+    // Trocou credencial/planilha -> derruba os tokens em cache pra não
+    // reusar um token/appToken da configuração antiga.
+    GM_setValue('feishu_token_cache', '');
+    aplicarConfigLocal();
+  }
+
+  function limparConfigLocal() {
+    GM_deleteValue(CHAVE_CONFIG_LOCAL);
+    GM_setValue('feishu_token_cache', '');
+    aplicarConfigLocal();
+  }
+
+  // Sobrepõe os valores locais por cima dos padrões de fábrica.
+  function aplicarConfigLocal() {
+    CONFIG.feishu = { ...CONFIG_PADRAO.feishu };
+    CONFIG.cpfFieldName = CONFIG_PADRAO.cpfFieldName;
+
+    const local = lerConfigLocal();
+    if (local.appId) CONFIG.feishu.appId = String(local.appId).trim();
+    if (local.appSecret) CONFIG.feishu.appSecret = String(local.appSecret).trim();
+    if (local.cpfFieldName) CONFIG.cpfFieldName = String(local.cpfFieldName).trim();
+
+    // Planilha: appToken (link de Base) e wikiNodeToken (link de Wiki) são
+    // mutuamente exclusivos — um zera o outro.
+    if (local.appToken) {
+      CONFIG.feishu.appToken = String(local.appToken).trim();
+      CONFIG.feishu.wikiNodeToken = '';
+    } else if (local.wikiNodeToken) {
+      CONFIG.feishu.wikiNodeToken = String(local.wikiNodeToken).trim();
+      CONFIG.feishu.appToken = '';
+    }
+    if (local.tableId) CONFIG.feishu.tableId = String(local.tableId).trim();
+  }
+
+  // Extrai os códigos da URL da Base do Feishu que a pessoa colar na tela ⚙️.
+  // Suporta link direto de Base (.../base/XXX?table=YYY) e link de Wiki
+  // (.../wiki/XXX?table=YYY). Devolve sempre um objeto com as 3 chaves.
+  function extrairTokensDaUrlFeishu(url) {
+    const out = { appToken: '', wikiNodeToken: '', tableId: '' };
+    if (!url) return out;
+    let u;
+    try {
+      u = new URL(String(url).trim());
+    } catch (e) {
+      return out;
+    }
+    const mBase = u.pathname.match(/\/base\/([A-Za-z0-9]+)/);
+    const mWiki = u.pathname.match(/\/wiki\/([A-Za-z0-9]+)/);
+    if (mBase) out.appToken = mBase[1];
+    else if (mWiki) out.wikiNodeToken = mWiki[1];
+    const tabela = u.searchParams.get('table');
+    if (tabela) out.tableId = tabela;
+    return out;
+  }
+
+  // Diz se dá pra usar o script (tem App Secret) e qual planilha está valendo.
+  function configEstaCompleta() {
+    return Boolean(CONFIG.feishu.appSecret && (CONFIG.feishu.appToken || CONFIG.feishu.wikiNodeToken) && CONFIG.feishu.tableId);
+  }
+
+  aplicarConfigLocal();
 
   // ======================================================================
   // 2) MAPA: coluna da sua Base -> chave interna do script
@@ -113,7 +235,7 @@
     tipoConta: 'Tipo de Conta',
     tipoPix: 'Tipo do Pix',
     chavePix: 'Chave pix',
-    tipoServico: 'Tipos de serviços ou materiais',
+    tipoServico: 'Tipos de serviços/materiais',
     pais: 'País',
     cidade: 'Cidade',
     codigoMunicipio: 'Codigo Município',
@@ -135,7 +257,7 @@
     tipoConta: 'Tipo de Conta',
     tipoPix: 'Tipo do Pix',
     chavePix: 'Chave pix',
-    tipoServico: 'Tipos de serviços ou materiais',
+    tipoServico: 'Tipos de serviços/materiais',
     pais: 'País',
     cidade: 'Cidade',
     codigoMunicipio: 'Codigo Município',
@@ -184,6 +306,13 @@
   // valor direto (mesmo via WfForm) não funciona neles.
   const CAMPOS_COMBOBOX = new Set(['banco', 'tipoConta', 'tipoPix', 'estado', 'tipoPagamento', 'matrizRegional']);
 
+  // "Tipos de serviços/materiais" tem tratamento próprio em preencherFormulario
+  // (não entra no CAMPOS_COMBOBOX de cima) porque o Portal já mostrou esse
+  // campo com os DOIS rótulos abaixo (com "/" e com " ou ") e como DOIS tipos
+  // de campo diferentes (lista e texto livre) — ver o "Caso especial" logo
+  // antes do preenchimento genérico.
+  const ROTULOS_TIPO_SERVICO = ['Tipos de serviços/materiais', 'Tipos de serviços ou materiais'];
+
   // Rótulos cujo valor precisa de DUAS caixas (mesma ideia do DDD/Telefone).
   // Pra "contaCorrente", a Base/OCR fornece dois valores separados (conta e dígito),
   // em vez de um só valor pra dividir.
@@ -195,20 +324,43 @@
   function gmRequest(details) {
     return new Promise((resolve, reject) => {
       GM_xmlhttpRequest({
+        timeout: 20000, // padrão; quem chamar pode passar outro valor em `details`
         ...details,
         onload: (res) => resolve(res),
-        onerror: (err) => reject(err),
-        ontimeout: () => reject(new Error('timeout')),
+        onerror: () => reject(new Error('erro de rede')),
+        ontimeout: () => reject(new Error('a conexão demorou demais (timeout)')),
       });
     });
   }
 
-  async function getTenantAccessToken() {
+  const esperar = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  // Espera uma condição virar verdadeira, checando a cada `intervalo` ms até
+  // `timeout` ms. Devolve o valor retornado por `condicao` assim que for
+  // "truthy" (ou o último valor falso, se estourar o tempo). É o que substitui
+  // as esperas fixas: em vez de "espera 300ms e torce", a gente confirma na
+  // hora que o formulário respondeu — normalmente muito antes dos 300ms.
+  async function aguardarCondicao(condicao, { timeout = 1500, intervalo = 25 } = {}) {
+    const limite = Date.now() + timeout;
+    let valor = condicao();
+    while (!valor && Date.now() < limite) {
+      await esperar(intervalo);
+      valor = condicao();
+    }
+    return valor;
+  }
+
+  async function getTenantAccessToken(tentativa = 1) {
     const cached = GM_getValue('feishu_token_cache', null);
-    if (cached) {
-      const parsed = JSON.parse(cached);
-      if (parsed.expiresAt - Date.now() > 5 * 60 * 1000) {
-        return parsed.token;
+    if (cached && tentativa === 1) {
+      try {
+        const parsed = JSON.parse(cached);
+        if (parsed.expiresAt - Date.now() > 5 * 60 * 1000) {
+          return parsed.token;
+        }
+      } catch (e) {
+        // Cache corrompido? Limpa e tenta de novo
+        GM_setValue('feishu_token_cache', '');
       }
     }
 
@@ -222,14 +374,30 @@
       }),
     });
 
-    const body = JSON.parse(res.responseText);
+    let body;
+    try {
+      body = JSON.parse(res.responseText);
+    } catch (e) {
+      throw new Error(`Resposta inválida do Feishu (não é JSON). Status: ${res.status}. Tente atualizar a página.`);
+    }
+
     if (body.code !== 0) {
-      throw new Error(`Falha ao autenticar no Feishu: ${body.msg} (code ${body.code})`);
+      // Se for erro 401 (credenciais), limpa cache e tenta 1 vez só mais
+      if ((body.code === 401 || body.msg.includes('invalid') || body.msg.includes('unauthorized')) && tentativa === 1) {
+        GM_setValue('feishu_token_cache', '');
+        console.warn('App Secret/ID pode estar expirado — tentando de novo…');
+        return getTenantAccessToken(2);
+      }
+      throw new Error(`Falha ao autenticar no Feishu: ${body.msg} (code ${body.code}). Confira App Secret na tela ⚙️.`);
+    }
+
+    if (!body.tenant_access_token) {
+      throw new Error('Feishu retornou OK mas sem token. Resposta: ' + JSON.stringify(body));
     }
 
     GM_setValue('feishu_token_cache', JSON.stringify({
       token: body.tenant_access_token,
-      expiresAt: Date.now() + body.expire * 1000,
+      expiresAt: Date.now() + (body.expire || 7200) * 1000,
     }));
 
     return body.tenant_access_token;
@@ -273,6 +441,35 @@
     return (str || '').replace(/\D/g, '');
   }
 
+  // "12345678900" -> "123.456.789-00" (só quando tem os 11 dígitos).
+  function formatarCpfPontos(digitos) {
+    const d = apenasDigitos(digitos);
+    return d.length === 11 ? `${d.slice(0, 3)}.${d.slice(3, 6)}.${d.slice(6, 9)}-${d.slice(9)}` : d;
+  }
+
+  // Converte um valor de campo da Base do Feishu (string, array de {text}, etc.)
+  // em texto simples.
+  function valorCampoTexto(v) {
+    if (v == null) return '';
+    if (typeof v === 'string') return v;
+    if (Array.isArray(v)) return v.map((x) => (x && x.text) || x).join(' ');
+    if (typeof v === 'object' && 'text' in v) return v.text;
+    return String(v);
+  }
+
+  // Escapa texto antes de jogar dentro de innerHTML no painel (seção 6).
+  // Os dados que aparecem ali vêm da sua Base do Feishu e da consulta pública
+  // de CNPJ — texto de fora do nosso controle. Sem isso, um valor com "<"
+  // (ex: um endereço ou nome mal formatado) viraria HTML de verdade dentro
+  // do painel, o que é arriscado rodando dentro do Tampermonkey (que tem
+  // acesso ao appSecret e à página). SEMPRE use esta função ao montar HTML
+  // com dado que não seja um texto fixo escrito por você no próprio script.
+  function escaparHtml(valor) {
+    return String(valor == null ? '' : valor).replace(/[&<>"']/g, (c) => ({
+      '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+    }[c]));
+  }
+
   // Quando o Tipo Pix é telefone, a chave precisa ir com "+55" colado na
   // frente do DDD, tudo junto (ex: "+5511957171810"), não só o número puro.
   function normalizarChavePix(chavePix, tipoPix) {
@@ -286,59 +483,59 @@
     return `+${comDdi}`;
   }
 
-  async function buscarMotoristaPorCpf(cpf) {
-    const token = await getTenantAccessToken();
-    const appToken = await getAppToken();
-    const cpfLimpo = apenasDigitos(cpf);
-    const url = `https://open.feishu.cn/open-apis/bitable/v1/apps/${appToken}/tables/${CONFIG.feishu.tableId}/records/search`;
+  // Busca o registro do motorista na Base do Feishu pelo CPF (campo configurado
+  // em CONFIG.cpfFieldName). Devolve { dados, anexos } ou null se não achar.
+  // "dados" é um objeto simples { chaveInterna: texto }, já convertido pro
+  // formato de DATA_FIELD_MAP. "anexos" guarda só os campos de arquivo que
+  // realmente têm arquivo anexado, no formato bruto da API do Feishu.
+  // Uma consulta ao records/search da Base. `corpo` é o body (filter/sort/etc.);
+  // `pageSize` (opcional) vira query param. Devolve os `items` crus.
+  async function pesquisarBitable(token, appToken, corpo, pageSize) {
+    let url = `https://open.feishu.cn/open-apis/bitable/v1/apps/${appToken}/tables/${CONFIG.feishu.tableId}/records/search`;
+    if (pageSize) url += `?page_size=${pageSize}`;
+    
+    let res;
+    try {
+      res = await gmRequest({
+        method: 'POST',
+        url,
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        data: JSON.stringify(corpo || {}),
+        timeout: 20000,
+      });
+    } catch (e) {
+      throw new Error(`Erro de rede ao consultar a Base do Feishu: ${e.message}`);
+    }
 
-    const res = await gmRequest({
-      method: 'POST',
-      url,
-      headers: {
-        Authorization: `Bearer ${token}`,
-        'Content-Type': 'application/json',
-      },
-      data: JSON.stringify({
-        filter: {
-          conjunction: 'and',
-          conditions: [
-            {
-              field_name: CONFIG.cpfFieldName,
-              operator: 'is',
-              value: [cpfLimpo],
-            },
-          ],
-        },
-      }),
-    });
+    let body;
+    try {
+      body = JSON.parse(res.responseText);
+    } catch (e) {
+      throw new Error(`Resposta inválida da Base (não é JSON). Status: ${res.status}. A Base pode estar fora do ar.`);
+    }
 
-    const body = JSON.parse(res.responseText);
     if (body.code !== 0) {
+      // Se for erro 401, o token expirou — deveria ter sido renovado em getTenantAccessToken
+      if (body.code === 401) {
+        GM_setValue('feishu_token_cache', '');
+        throw new Error(`Token expirou. Atualize a página e tente de novo. (${body.msg})`);
+      }
       throw new Error(`Erro ao buscar na Base: ${body.msg} (code ${body.code})`);
     }
 
-    const items = body.data.items || [];
-    if (items.length === 0) return null;
-
-    // Se houver mais de um resultado (CPF duplicado na planilha), pega o mais recente
-    const record = items[items.length - 1];
-    const fields = record.fields;
-
-    const valorTexto = (v) => {
-      if (v == null) return '';
-      if (typeof v === 'string') return v;
-      if (Array.isArray(v)) return v.map((x) => (x && x.text) || x).join(' ');
-      if (typeof v === 'object' && 'text' in v) return v.text;
-      return String(v);
-    };
-
-    const dados = {};
-    for (const [chave, colunaBase] of Object.entries(DATA_FIELD_MAP)) {
-      dados[chave] = valorTexto(fields[colunaBase]);
+    if (!body.data) {
+      throw new Error(`Formato inesperado na resposta da Base (sem campo 'data'). Resposta: ${JSON.stringify(body).slice(0, 200)}`);
     }
 
-    // Anexos (PDF/imagem) ficam em formato diferente: array de {file_token, name, type, size}
+    return (body.data && body.data.items) || [];
+  }
+
+  function extrairRegistro(fields) {
+    const dados = {};
+    for (const [chave, colunaBase] of Object.entries(DATA_FIELD_MAP)) {
+      dados[chave] = valorCampoTexto(fields[colunaBase]);
+    }
+    // Anexos (PDF/imagem): array de {file_token, name, type, size}
     const anexos = {};
     for (const [chave, colunaBase] of Object.entries(ATTACHMENT_FIELD_MAP)) {
       const bruto = fields[colunaBase];
@@ -346,83 +543,243 @@
         anexos[chave] = bruto;
       }
     }
-
     return { dados, anexos };
   }
 
-  // Consulta pública de dados do CNPJ (BrasilAPI espelha os dados da Receita Federal,
-  // sem precisar de captcha) — é o que você já faz manualmente no site da Receita.
-  // Preenche Razão Social, Nome Fantasia, Endereço, Bairro e CEP automaticamente,
-  // e já confere se o CNAE é um dos aceitos pelo manual (5320-2/02 ou 4930-2/01).
-  async function buscarDadosCnpj(cnpj) {
-    const cnpjLimpo = apenasDigitos(cnpj);
-    if (!cnpjLimpo) return null;
+  async function buscarMotoristaPorCpf(cpf) {
+    const token = await getTenantAccessToken();
+    const appToken = await getAppToken();
+    const cpfLimpo = apenasDigitos(cpf);
+    const campo = CONFIG.cpfFieldName;
 
-    const res = await gmRequest({
-      method: 'GET',
-      url: `https://brasilapi.com.br/api/cnpj/v1/${cnpjLimpo}`,
+    // 1) Busca aceitando os dois jeitos que a Base pode guardar o CPF:
+    //    só dígitos ("12345678900") OU pontuado ("123.456.789-00"), e também
+    //    exatamente o que a pessoa digitou.
+    const formas = [...new Set([cpfLimpo, formatarCpfPontos(cpfLimpo), String(cpf || '').trim()])].filter(Boolean);
+    let items = await pesquisarBitable(token, appToken, {
+      filter: {
+        conjunction: 'or',
+        conditions: formas.map((v) => ({ field_name: campo, operator: 'is', value: [v] })),
+      },
     });
 
-    if (res.status !== 200) {
-      throw new Error(`Não foi possível consultar o CNPJ (status ${res.status}). Confira se o CNPJ está correto.`);
-    }
-
-    const body = JSON.parse(res.responseText);
-
-    const codigosCnae = [body.cnae_fiscal, ...(body.cnaes_secundarios || []).map((c) => c.codigo)]
-      .filter(Boolean).map((c) => String(c));
-    const cnaeAceito = codigosCnae.some((c) => CONFIG.cnaesAceitos.includes(c));
-
-    const resultado = {
-      razaoSocial: body.razao_social || '',
-      // Muitos MEIs não têm Nome Fantasia registrado — usa a Razão Social como
-      // reserva pra não deixar o campo em branco.
-      nomeFantasia: body.nome_fantasia || body.razao_social || '',
-      endereco: [body.logradouro, body.numero].filter(Boolean).join(', '),
-      bairroSimples: body.bairro || '',
-      municipio: body.municipio || '',
-      cep: body.cep || '',
-      situacaoCadastral: body.descricao_situacao_cadastral || '',
-      cnaePrincipal: body.cnae_fiscal_descricao || '',
-      cnaeAceito,
-    };
-
-    // A BrasilAPI às vezes não tem logradouro/número/CEP pra determinados CNPJs
-    // (mesmo a Receita tendo) — tenta uma segunda fonte pra completar o que faltar.
-    if (!resultado.endereco || !resultado.cep) {
+    // 2) Ainda não achou? Varre a tabela e compara SÓ OS DÍGITOS — assim pega
+    //    qualquer pontuação estranha e até CPF guardado como número (que pode
+    //    ter perdido o zero da frente). LIMIT: 100 registros (era 500) pra evitar
+    //    varreção muito pesada em Bases grandes.
+    if (items.length === 0) {
       try {
-        const reforco = await buscarDadosCnpjReceitaWs(cnpjLimpo);
-        if (!resultado.endereco && reforco.endereco) resultado.endereco = reforco.endereco;
-        if (!resultado.bairroSimples && reforco.bairro) resultado.bairroSimples = reforco.bairro;
-        if (!resultado.municipio && reforco.municipio) resultado.municipio = reforco.municipio;
-        if (!resultado.cep && reforco.cep) resultado.cep = reforco.cep;
+        const alvo = cpfLimpo.padStart(11, '0');
+        const todos = await Promise.race([
+          pesquisarBitable(token, appToken, {}, 100),
+          new Promise((_, reject) => setTimeout(() => reject(new Error('timeout na varredura')), 10000))
+        ]);
+        items = todos.filter((it) => {
+          const guardado = apenasDigitos(valorCampoTexto(it.fields && it.fields[campo]));
+          return guardado === cpfLimpo || guardado.padStart(11, '0') === alvo;
+        });
       } catch (e) {
-        console.warn('Reforço via ReceitaWS também falhou:', e.message);
+        console.warn('Varredura de reserva do CPF falhou:', e.message);
       }
     }
 
-    // Campo Bairro do formulário é usado também pra guardar município + UF fixo (SP)
-    resultado.bairro = [resultado.bairroSimples, resultado.municipio, 'SP'].filter(Boolean).join(', ');
-
-    return resultado;
+    if (items.length === 0) return null;
+    // CPF duplicado na planilha -> pega o registro mais recente
+    return extrairRegistro(items[items.length - 1].fields);
   }
 
-  // Segunda fonte de dados do CNPJ (reforço quando a BrasilAPI não traz
-  // logradouro/número/CEP). Mesma ideia da consulta manual no site da Receita.
-  async function buscarDadosCnpjReceitaWs(cnpjLimpo) {
-    const res = await gmRequest({
-      method: 'GET',
-      url: `https://receitaws.com.br/v1/cnpj/${cnpjLimpo}`,
-    });
-    const body = JSON.parse(res.responseText);
-    if (body.status === 'ERROR') {
-      throw new Error(body.message || 'Erro ao consultar CNPJ na ReceitaWS.');
+  // ======================================================================
+  // CONSULTA PÚBLICA DE CNPJ — mesma info que você olha no site da Receita.
+  //
+  // Usa 3 fontes gratuitas EM CASCATA. Se a primeira cair (fora do ar, CNPJ
+  // ainda não indexado -> 404/400, ou "limite de consultas" -> 429), tenta a
+  // próxima. Só falha de verdade se TODAS falharem.
+  //   1) BrasilAPI   (brasilapi.com.br)
+  //   2) CNPJá Open  (open.cnpja.com)   — costuma ter MEI novo mais rápido
+  //   3) ReceitaWS   (receitaws.com.br) — 3 consultas/min no plano grátis
+  //
+  // Preenche Razão Social, Nome Fantasia, Endereço, Bairro, CEP e confere se
+  // o CNAE é um dos aceitos pelo manual (5320-2/02 ou 4930-2/01).
+  // ======================================================================
+
+  // Normaliza qualquer coisa que venha na coluna CNPJ da Base (com pontos,
+  // traço, barra, espaços — ou salvo como NÚMERO, caso em que o zero da frente
+  // some) para os 14 dígitos que as APIs esperam.
+  function normalizarCnpj(valor) {
+    let d = apenasDigitos(valor);
+    if (d.length > 14) d = d.slice(-14);                 // veio algo grudado na frente
+    if (d.length > 0 && d.length < 14) d = d.padStart(14, '0'); // zero à esquerda perdido
+    return d;
+  }
+
+  // CNAE em 7 dígitos, sem pontuação. Aceita number (BrasilAPI/CNPJá) ou
+  // string formatada tipo "53.20-2-02" (ReceitaWS).
+  function cnaeSeteDigitos(valor) {
+    const d = apenasDigitos(valor);
+    return d ? d.padStart(7, '0') : '';
+  }
+
+  // --- Parsers: recebem o corpo cru de cada API e devolvem o formato comum.
+  //     Lançam erro se aquela API não achou o CNPJ (aí o cascata vai pra próxima). ---
+
+  function parseCnpjBrasilApi(body) {
+    if (!body || !body.razao_social) {
+      throw new Error((body && body.message) || 'CNPJ não encontrado (BrasilAPI)');
     }
+    const codigos = [body.cnae_fiscal, ...((body.cnaes_secundarios || []).map((c) => c && c.codigo))]
+      .map(cnaeSeteDigitos).filter(Boolean);
+    // logradouro do BrasilAPI vem sem o tipo ("PAULISTA"); tipo fica à parte
+    // ("AVENIDA"). Junta os dois, mas sem duplicar se já vier junto.
+    const via = (body.logradouro || '').trim();
+    const tipoVia = (body.descricao_tipo_de_logradouro || '').trim();
+    const logradouro = (tipoVia && via && !via.toUpperCase().startsWith(tipoVia.toUpperCase()))
+      ? `${tipoVia} ${via}` : (via || tipoVia);
     return {
-      endereco: [body.logradouro, body.numero].filter(Boolean).join(', '),
-      bairro: body.bairro || '',
+      fonte: 'BrasilAPI',
+      razaoSocial: body.razao_social || '',
+      nomeFantasia: body.nome_fantasia || '',
+      logradouro,
+      numero: body.numero || '',
+      bairroSimples: body.bairro || '',
       municipio: body.municipio || '',
-      cep: body.cep || '',
+      cep: apenasDigitos(body.cep),
+      situacaoCadastral: (body.descricao_situacao_cadastral || '').toUpperCase(),
+      cnaePrincipal: body.cnae_fiscal_descricao || '',
+      codigosCnae: codigos,
+    };
+  }
+
+  function parseCnpjCnpja(body) {
+    const nome = body && body.company && body.company.name;
+    if (!nome) {
+      throw new Error((body && body.message) || 'CNPJ não encontrado (CNPJá)');
+    }
+    const end = body.address || {};
+    const codigos = [body.mainActivity && body.mainActivity.id,
+      ...((body.sideActivities || []).map((c) => c && c.id))]
+      .map(cnaeSeteDigitos).filter(Boolean);
+    return {
+      fonte: 'CNPJá',
+      razaoSocial: nome,
+      nomeFantasia: body.alias || '',
+      logradouro: end.street || '',
+      numero: end.number || '',
+      bairroSimples: end.district || '',
+      municipio: end.city || '',
+      cep: apenasDigitos(end.zip),
+      situacaoCadastral: ((body.status && body.status.text) || '').toUpperCase(),
+      cnaePrincipal: (body.mainActivity && body.mainActivity.text) || '',
+      codigosCnae: codigos,
+    };
+  }
+
+  function parseCnpjReceitaWs(body) {
+    if (!body || body.status === 'ERROR' || !body.nome) {
+      throw new Error((body && body.message) || 'CNPJ não encontrado (ReceitaWS)');
+    }
+    const codigos = [...(body.atividade_principal || []), ...(body.atividades_secundarias || [])]
+      .map((c) => cnaeSeteDigitos(c && c.code)).filter(Boolean);
+    return {
+      fonte: 'ReceitaWS',
+      razaoSocial: body.nome || '',
+      nomeFantasia: body.fantasia || '',
+      logradouro: body.logradouro || '',
+      numero: body.numero || '',
+      bairroSimples: body.bairro || '',
+      municipio: body.municipio || '',
+      cep: apenasDigitos(body.cep),
+      situacaoCadastral: (body.situacao || '').toUpperCase(),
+      cnaePrincipal: (body.atividade_principal && body.atividade_principal[0] && body.atividade_principal[0].text) || '',
+      codigosCnae: codigos,
+    };
+  }
+
+  const FONTES_CNPJ = [
+    { nome: 'BrasilAPI', url: (c) => `https://brasilapi.com.br/api/cnpj/v1/${c}`, parse: parseCnpjBrasilApi },
+    { nome: 'CNPJá', url: (c) => `https://open.cnpja.com/office/${c}`, parse: parseCnpjCnpja },
+    { nome: 'ReceitaWS', url: (c) => `https://receitaws.com.br/v1/cnpj/${c}`, parse: parseCnpjReceitaWs },
+  ];
+
+  // Consulta UMA fonte. Nunca lança: devolve o objeto no formato comum, ou null
+  // se a fonte não achou / caiu / demorou demais (motivo vai pro console, F12).
+  async function consultarUmaFonteCnpj(fonte, cnpj) {
+    try {
+      const res = await gmRequest({ method: 'GET', url: fonte.url(cnpj), timeout: 15000 });
+      let body;
+      try {
+        body = JSON.parse(res.responseText);
+      } catch (e) {
+        console.warn(`CNPJ via ${fonte.nome}: resposta não é JSON (status ${res.status}).`);
+        return null;
+      }
+      // O status HTTP é ignorado de propósito: o que vale é o CONTEÚDO. Se a
+      // fonte devolveu dados bons com um status estranho, aproveita; se
+      // devolveu erro (mesmo com 200), o parser lança e cai fora aqui embaixo.
+      const dados = fonte.parse(body);
+      if (!dados.razaoSocial) {
+        console.warn(`CNPJ via ${fonte.nome}: veio sem razão social (status ${res.status}).`);
+        return null;
+      }
+      return dados;
+    } catch (e) {
+      console.warn(`CNPJ via ${fonte.nome} falhou:`, e && e.message ? e.message : e);
+      return null;
+    }
+  }
+
+  async function buscarDadosCnpj(cnpjBruto) {
+    const cnpj = normalizarCnpj(cnpjBruto);
+    if (cnpj.length !== 14) {
+      throw new Error(`CNPJ inválido na Base ("${cnpjBruto}"): esperado 14 dígitos, veio ${cnpj.length}. Corrija na planilha.`);
+    }
+
+    let base = null;
+    const tentativas = [];
+    for (const fonte of FONTES_CNPJ) {
+      const r = await consultarUmaFonteCnpj(fonte, cnpj);
+      tentativas.push(`${fonte.nome}: ${r ? 'ok' : 'falhou'}`);
+      if (!r) continue;
+
+      if (!base) {
+        base = r;
+      } else {
+        // Já temos os dados de uma fonte; usa a próxima só pra completar buracos.
+        base.logradouro = base.logradouro || r.logradouro;
+        base.numero = base.numero || r.numero;
+        base.bairroSimples = base.bairroSimples || r.bairroSimples;
+        base.municipio = base.municipio || r.municipio;
+        base.cep = base.cep || r.cep;
+        base.situacaoCadastral = base.situacaoCadastral || r.situacaoCadastral;
+        base.cnaePrincipal = base.cnaePrincipal || r.cnaePrincipal;
+        if (r.codigosCnae && r.codigosCnae.length) {
+          base.codigosCnae = Array.from(new Set([...(base.codigosCnae || []), ...r.codigosCnae]));
+        }
+      }
+
+      // Já tem o essencial (nome + algum endereço)? Não precisa consultar as outras.
+      if (base.razaoSocial && (base.logradouro || base.cep)) break;
+    }
+
+    if (!base) {
+      throw new Error(`Nenhuma fonte de CNPJ respondeu (${tentativas.join(' | ')}). Espere 1 min e tente de novo, ou consulte direto no site da Receita.`);
+    }
+
+    const cnaeAceito = (base.codigosCnae || []).some((c) => CONFIG.cnaesAceitos.includes(c));
+
+    return {
+      razaoSocial: base.razaoSocial,
+      // Muitos MEIs não têm Nome Fantasia — cai pra Razão Social pra não deixar vazio.
+      nomeFantasia: base.nomeFantasia || base.razaoSocial || '',
+      endereco: [base.logradouro, base.numero].filter(Boolean).join(', '),
+      bairroSimples: base.bairroSimples || '',
+      municipio: base.municipio || '',
+      cep: base.cep || '',
+      situacaoCadastral: base.situacaoCadastral || '',
+      cnaePrincipal: base.cnaePrincipal || '',
+      cnaeAceito,
+      fonteUsada: base.fonte,
+      // Campo Bairro do formulário guarda bairro + município + UF fixa (SP).
+      bairro: [base.bairroSimples, base.municipio, 'SP'].filter(Boolean).join(', '),
     };
   }
 
@@ -436,13 +793,34 @@
         url,
         headers: { Authorization: `Bearer ${token}` },
         responseType: 'blob',
+        timeout: 60000,
         onload: (res) => {
           if (res.status === 200) resolve(res.response);
           else reject(new Error(`Falha ao baixar anexo (status ${res.status}) — pode faltar permissão de leitura de arquivos no app.`));
         },
         onerror: () => reject(new Error('Erro de rede ao baixar anexo.')),
+        ontimeout: () => reject(new Error('o download do anexo demorou demais (timeout).')),
       });
     });
+  }
+
+  // Um mesmo anexo pode ser baixado mais de uma vez no mesmo fluxo (ex: lido
+  // por OCR na busca do CPF e, minutos depois, anexado de novo no clique de
+  // "Preencher formulário"). Esse cache evita repetir o download da J&T/Feishu
+  // pra um arquivo que já baixamos antes — guarda por file_token, que é único
+  // por arquivo, então não tem risco de misturar anexo de motoristas diferentes.
+  // LIMITE: máx 20 arquivos em cache pra evitar memory leak.
+  const cacheAnexosBaixados = new Map(); // file_token -> Promise<Blob>
+  const LIMITE_CACHE_ANEXOS = 20;
+  function baixarAnexoComCache(fileToken) {
+    if (!cacheAnexosBaixados.has(fileToken)) {
+      if (cacheAnexosBaixados.size >= LIMITE_CACHE_ANEXOS) {
+        const primeiraChave = cacheAnexosBaixados.keys().next().value;
+        cacheAnexosBaixados.delete(primeiraChave);
+      }
+      cacheAnexosBaixados.set(fileToken, baixarAnexo(fileToken));
+    }
+    return cacheAnexosBaixados.get(fileToken);
   }
 
   // Abre um documento da Base numa nova aba, pra você ler e copiar os dados
@@ -452,12 +830,18 @@
   async function abrirAnexo(arquivo) {
     const novaAba = window.open('', '_blank');
     try {
-      const blob = await baixarAnexo(arquivo.file_token);
-      const url = URL.createObjectURL(blob);
-      if (novaAba) novaAba.location.href = url;
+      const blob = await baixarAnexoComCache(arquivo.file_token);
+      if (novaAba) novaAba.location.href = URL.createObjectURL(blob);
     } catch (e) {
-      if (novaAba) novaAba.close();
-      alert('Erro ao abrir documento "' + (arquivo.name || '') + '": ' + e.message);
+      console.error('Erro ao abrir documento:', e);
+      // Mostra o erro na própria aba (menos intrusivo que um alert modal).
+      if (novaAba) {
+        try {
+          novaAba.document.title = 'Erro ao abrir documento';
+          novaAba.document.body.style.cssText = 'font:14px/1.5 system-ui,Segoe UI,Arial;padding:24px;color:#c0392b';
+          novaAba.document.body.textContent = `Erro ao abrir "${arquivo.name || 'documento'}": ${e.message}`;
+        } catch (_) { novaAba.close(); }
+      }
     }
   }
 
@@ -466,6 +850,11 @@
   //     Só funciona pra imagem (foto/print); se vier em PDF, abre numa aba
   //     pra você copiar à mão (mais seguro que arriscar OCR ruim num PDF).
   // ======================================================================
+  // Lista fechada de propósito (em vez de "achar qualquer palavra antes de
+  // 'banco'"): assim o OCR só preenche o campo Banco quando reconhece um nome
+  // de verdade, evitando lixo de leitura errada. Se aparecer um banco novo que
+  // não está preenchendo sozinho, é só adicionar o nome aqui (minúsculo, sem
+  // acento é opcional — normalizarTexto já remove acento na comparação).
   const NOMES_BANCOS_CONHECIDOS = [
     'nubank', 'itau', 'itaú', 'bradesco', 'santander', 'banco do brasil', 'caixa',
     'inter', 'c6', 'sicoob', 'sicredi', 'original', 'safra', 'btg', 'banco pan',
@@ -504,16 +893,80 @@
     return resultado;
   }
 
-  // Baixa e roda o OCR num anexo (usado pelo comprovante bancário, CNH e PIS).
-  // Em PDF nem tenta OCR — abre numa aba pra você copiar à mão.
-  async function lerImagemOcr(arquivo) {
-    if (ehArquivoPdf(arquivo)) {
-      abrirAnexo(arquivo);
-      return { motivo: 'pdf' };
+  // Criar um worker do Tesseract do zero (baixar wasm + modelo de idioma "por",
+  // ~5MB, e compilar) é a parte mais lenta do OCR. Cria UM só e reaproveita pro
+  // resto da sessão.
+  //
+  // ANTES: era criado assim que o painel abria, EM TODA página do Portal — o
+  // Portal recarrega o tempo todo nesse fluxo, então era MB baixado + worker
+  // recriado a cada navegação, mesmo sem nunca ler documento nenhum. AGORA: só
+  // é criado quando existe de fato um comprovante bancário pra ler (ver
+  // lerImagemOcr), e o download da imagem roda em paralelo com essa criação.
+  let promessaTesseractWorker = null;
+  function obterTesseractWorker() {
+    if (!promessaTesseractWorker) {
+      promessaTesseractWorker = (async () => {
+        try {
+          if (typeof Tesseract === 'undefined') throw new Error('biblioteca de OCR (Tesseract) não carregou');
+          return await Tesseract.createWorker('por');
+        } catch (e) {
+          promessaTesseractWorker = null; // deixa tentar de novo na próxima
+          throw e;
+        }
+      })();
     }
+    return promessaTesseractWorker;
+  }
+
+  // Foto de comprovante costuma vir gigante (4000px+). O OCR num monstro desse
+  // leva vários segundos e não melhora a leitura de texto impresso. Se for
+  // grande demais, reduz pra ~1800px de largura antes de reconhecer.
+  async function reduzirImagemParaOcr(blob) {
+    const LARGURA_ALVO = 1800;
     try {
-      const blob = await baixarAnexo(arquivo.file_token);
-      const { data: { text } } = await Tesseract.recognize(blob, 'por');
+      if (!blob || !blob.type || !blob.type.startsWith('image/')) return blob;
+      const bitmap = await createImageBitmap(blob);
+      if (bitmap.width <= LARGURA_ALVO * 1.15) {
+        bitmap.close && bitmap.close();
+        return blob;
+      }
+      const escala = LARGURA_ALVO / bitmap.width;
+      const canvas = document.createElement('canvas');
+      canvas.width = LARGURA_ALVO;
+      canvas.height = Math.round(bitmap.height * escala);
+      canvas.getContext('2d').drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+      bitmap.close && bitmap.close();
+      const menor = await new Promise((r) => canvas.toBlob(r, 'image/jpeg', 0.9));
+      return menor || blob;
+    } catch (e) {
+      console.warn('Não deu pra reduzir a imagem antes do OCR — usando original.', e);
+      return blob;
+    }
+  }
+
+  // Baixa e roda o OCR num anexo (usado pelo comprovante bancário). Se for
+  // PDF, primeiro converte a 1ª página em imagem (mesma conversão usada pra
+  // anexar no formulário — seção 4c logo abaixo) e roda o OCR nessa imagem;
+  // só abre numa aba se a conversão falhar.
+  async function lerImagemOcr(arquivo) {
+    try {
+      const promessaWorker = obterTesseractWorker(); // começa a esquentar já
+
+      let fonteOcr;
+      if (ehArquivoPdf(arquivo)) {
+        fonteOcr = await converterPdfParaImagemComCache(arquivo);
+        if (!fonteOcr) {
+          promessaWorker.catch(() => {}); // não vamos usar; evita "unhandled rejection"
+          abrirAnexo(arquivo);
+          return { motivo: 'pdf' };
+        }
+      } else {
+        fonteOcr = await baixarAnexoComCache(arquivo.file_token);
+        fonteOcr = await reduzirImagemParaOcr(fonteOcr);
+      }
+
+      const worker = await promessaWorker;
+      const { data: { text } } = await worker.recognize(fonteOcr);
       return { texto: text, motivo: null };
     } catch (e) {
       console.warn(`Falha no OCR de "${arquivo.name || 'documento'}":`, e);
@@ -521,8 +974,7 @@
     }
   }
 
-  // Lê o comprovante bancário (se existir e for imagem) e devolve o que
-  // conseguiu extrair. Em PDF, abre o arquivo numa aba e devolve vazio.
+  // Lê o comprovante bancário (se existir) e devolve o que conseguiu extrair.
   async function lerComprovanteBancario(anexos, aoAtualizarStatus) {
     const arquivo = anexos && anexos.comprovanteBancario && anexos.comprovanteBancario[0];
     if (!arquivo) return { extraido: {}, motivo: null };
@@ -530,6 +982,99 @@
     const leitura = await lerImagemOcr(arquivo);
     if (leitura.motivo) return { extraido: {}, motivo: leitura.motivo, erro: leitura.erro };
     return { extraido: extrairDadosBancariosDoTexto(leitura.texto), motivo: null, textoBruto: leitura.texto };
+  }
+
+  // Endereço/Bairro/CEP continuam sendo lidos manualmente pelo botão "Comprovante
+  // de residência" no painel (abre o documento numa aba) — testamos ler isso
+  // automaticamente por OCR, mas o formato varia demais entre contas de luz/
+  // água/telefone pra valer a pena manter como preenchimento automático.
+
+  // ======================================================================
+  // 4c) CONVERSÃO DE PDF -> IMAGEM — usada só na hora de anexar automaticamente
+  //     no formulário (logo abaixo, em anexarArquivosNoCampo). Se o Portal
+  //     aceitar/preferir imagem a PDF no upload, isso evita anexar o PDF cru.
+  // ======================================================================
+  const PDF_PARA_IMAGEM = {
+    // Motor de renderização do PDF (pdf.js), carregado via @require no topo do
+    // arquivo. Ele precisa de um "worker" à parte pra rodar — não dá pra criar
+    // esse worker direto de cdn.jsdelivr.net (o navegador bloqueia Worker de
+    // outro domínio), então baixamos o texto dele com GM_xmlhttpRequest (que
+    // ignora essa restrição) e criamos um arquivo local (Blob) a partir disso.
+    workerUrl: 'https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/pdf.worker.min.js',
+    // Escala da imagem gerada: 1 = 72 DPI (tela), 3 ≈ 216 DPI (boa nitidez pra
+    // documento). Se a imagem sair borrada, aumente; se o arquivo ficar grande
+    // demais pro upload do Portal, diminua.
+    escala: 3,
+    // Qualidade do JPEG gerado, de 0 (pior/menor) a 1 (melhor/maior).
+    qualidade: 0.92,
+  };
+
+  // Só faz o download do worker do pdf.js na primeira vez que for preciso, e
+  // reaproveita a mesma "promessa pronta" depois — evita baixar de novo a cada PDF.
+  let promessaPdfJsPronto = null;
+  function garantirPdfJsPronto() {
+    if (!promessaPdfJsPronto) {
+      promessaPdfJsPronto = (async () => {
+        try {
+          if (typeof pdfjsLib === 'undefined') throw new Error('biblioteca de PDF (pdf.js) não carregou');
+          const res = await gmRequest({ method: 'GET', url: PDF_PARA_IMAGEM.workerUrl, timeout: 30000 });
+          const blobWorker = new Blob([res.responseText], { type: 'application/javascript' });
+          pdfjsLib.GlobalWorkerOptions.workerSrc = URL.createObjectURL(blobWorker);
+        } catch (e) {
+          promessaPdfJsPronto = null; // deixa tentar de novo depois
+          throw e;
+        }
+      })();
+    }
+    return promessaPdfJsPronto;
+  }
+
+  // Converte a 1ª página de um PDF numa imagem JPEG. Se o PDF tiver mais de 1
+  // página, só a primeira vira imagem (avisa no console, F12, nesse caso) —
+  // documentos desse processo (comprovante, CNH, PIS) normalmente têm 1 página só.
+  // Devolve null se der algum problema (quem chamar deve usar o PDF original como reserva).
+  async function converterPdfParaImagem(blobPdf, nomeOriginal) {
+    await garantirPdfJsPronto();
+
+    const pdf = await pdfjsLib.getDocument({ data: await blobPdf.arrayBuffer() }).promise;
+    if (pdf.numPages > 1) {
+      console.warn(`"${nomeOriginal || 'documento'}" tem ${pdf.numPages} páginas — só a 1ª foi convertida em imagem pro anexo.`);
+    }
+
+    const pagina = await pdf.getPage(1);
+    const viewport = pagina.getViewport({ scale: PDF_PARA_IMAGEM.escala });
+    const canvas = document.createElement('canvas');
+    canvas.width = viewport.width;
+    canvas.height = viewport.height;
+    await pagina.render({ canvasContext: canvas.getContext('2d'), viewport }).promise;
+
+    const blobImagem = await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', PDF_PARA_IMAGEM.qualidade));
+    if (!blobImagem) return null;
+
+    const novoNome = (nomeOriginal || 'documento').replace(/\.pdf$/i, '') + '.jpg';
+    return new File([blobImagem], novoNome, { type: 'image/jpeg' });
+  }
+
+  // Renderizar um PDF é o passo mais pesado desse script (abre o PDF inteiro,
+  // desenha a página num canvas em alta resolução). Um mesmo PDF pode passar
+  // por aqui duas vezes — uma pro OCR (lerImagemOcr), outra pro anexo automático
+  // (anexarArquivosNoCampo) — esse cache garante que a conversão roda só 1 vez
+  // por arquivo, e a segunda chamada reaproveita o resultado pronto.
+  // LIMITE: máx 10 PDFs em cache pra evitar memory leak.
+  const cacheImagensConvertidas = new Map(); // file_token -> Promise<File|null>
+  const LIMITE_CACHE_PDFS = 10;
+  function converterPdfParaImagemComCache(arquivo) {
+    if (!cacheImagensConvertidas.has(arquivo.file_token)) {
+      if (cacheImagensConvertidas.size >= LIMITE_CACHE_PDFS) {
+        const primeiraChave = cacheImagensConvertidas.keys().next().value;
+        cacheImagensConvertidas.delete(primeiraChave);
+      }
+      cacheImagensConvertidas.set(arquivo.file_token, (async () => {
+        const blob = await baixarAnexoComCache(arquivo.file_token);
+        return converterPdfParaImagem(blob, arquivo.name);
+      })());
+    }
+    return cacheImagensConvertidas.get(arquivo.file_token);
   }
 
   // Baixa os arquivos de um anexo e injeta no campo de upload (input type=file) correspondente
@@ -547,8 +1092,31 @@
     const dt = new DataTransfer();
     for (const arq of arquivos) {
       try {
-        const blob = await baixarAnexo(arq.file_token);
-        dt.items.add(new File([blob], arq.name || 'documento', { type: blob.type || arq.type || 'application/octet-stream' }));
+        let arquivoFinal;
+
+        // No formulário TAC, PDF vira imagem antes de anexar (ver seção 4c). Se
+        // esse mesmo arquivo já foi lido por OCR nessa busca, a conversão vem do
+        // cache (não reprocessa o PDF de novo). Se a conversão falhar por
+        // qualquer motivo, cai pro PDF original em vez de perder o anexo inteiro.
+        if (ehArquivoPdf(arq)) {
+          try {
+            const imagemConvertida = await converterPdfParaImagemComCache(arq);
+            if (imagemConvertida) {
+              arquivoFinal = imagemConvertida;
+            } else {
+              console.warn(`Não deu pra converter "${arq.name}" de PDF pra imagem — anexando o PDF original.`);
+            }
+          } catch (e) {
+            console.warn(`Erro ao converter "${arq.name}" de PDF pra imagem — anexando o PDF original.`, e);
+          }
+        }
+
+        if (!arquivoFinal) {
+          const blob = await baixarAnexoComCache(arq.file_token);
+          arquivoFinal = new File([blob], arq.name || 'documento', { type: blob.type || arq.type || 'application/octet-stream' });
+        }
+
+        dt.items.add(arquivoFinal);
       } catch (e) {
         console.warn('Falha ao baixar anexo', arq.name, e);
       }
@@ -567,7 +1135,7 @@
   // ======================================================================
   function normalizarTexto(txt) {
     return (txt || '')
-      .normalize('NFD').replace(/[̀-ͯ]/g, '') // remove acentos
+      .normalize('NFD').replace(/[\u0300-\u036f]/g, '') // remove acentos (\u escapado: evita caractere invisível se corromper ao copiar/colar)
       .toLowerCase()
       .replace(/[*:|]/g, ' ')
       .replace(/\s*\/\s*/g, '/') // "Matriz/ Regional" e "Matriz /Regional" viram "matriz/regional"
@@ -583,7 +1151,7 @@
   }
 
   // Compara "mesma linha" comparando FAIXAS verticais, não só o topo. Rótulos
-  // longos (ex: "Tipos de serviços ou materiais", "Matriz/ Regional do
+  // longos (ex: "Tipos de serviços/materiais", "Matriz/ Regional do
   // solicitante") quebram em várias linhas quando a coluna é estreita, ficando
   // bem mais altos que a caixinha ao lado — só comparar o topo (±25px) fazia
   // esses dois campos específicos nunca serem encontrados. Agora basta o centro
@@ -601,11 +1169,24 @@
   // (o Weaver tem milhares de elementos numa tabela dessas) — era o maior
   // gargalo de velocidade no "Preencher formulário". `preencherFormulario`
   // monta essa lista uma vez e reaproveita em todas as buscas de campo.
+  // Otimização: QuerySelectorAll ao invés de querySelectorAll('body *')
+  const TAGS_SEM_ROTULO = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'IFRAME', 'CANVAS', 'SVG', 'PATH', 'BUTTON', 'FORM', 'TABLE']);
   function coletarRotulosDoFormulario() {
-    return Array.from(document.querySelectorAll('body *'))
-      .filter((el) => el.children.length <= 2 && estaVisivel(el))
-      .map((el) => ({ el, texto: normalizarTexto(el.textContent) }))
-      .filter((r) => r.texto);
+    const out = [];
+    const todos = document.querySelectorAll('body *:not(script):not(style):not(noscript):not(iframe):not(canvas):not(svg)');
+    for (let i = 0; i < Math.min(todos.length, 5000); i++) { // limite de 5000 elementos pra segurança
+      const el = todos[i];
+      // Filtros BARATOS primeiro (contagem de filhos, tag, tamanho do texto) —
+      // só chama estaVisivel (força layout) e normalizarTexto (regex) no que
+      // sobra. Um rótulo de campo é curto; textão não é rótulo.
+      if (el.children.length > 2 || TAGS_SEM_ROTULO.has(el.tagName)) continue;
+      const bruto = el.textContent;
+      if (!bruto || bruto.length > 90 || bruto.length < 2) continue;
+      if (!estaVisivel(el)) continue;
+      const texto = normalizarTexto(bruto);
+      if (texto && texto.length > 1) out.push({ el, texto });
+    }
+    return out;
   }
 
   // Acha o(s) input/select/textarea de um rótulo pela POSIÇÃO VISUAL na tela —
@@ -617,10 +1198,11 @@
   // `minimo=2` serve para rótulos como "DDD/Telefone" que têm duas caixas.
   // `rotulosCache`/`camposCache` são opcionais — se não vierem, busca ao vivo
   // (usado só por chamadas avulsas fora de preencherFormulario).
+  // Otimização: pré-filtra campos visíveis antes de chamar getBoundingClientRect
   function encontrarCamposDoRotulo(rotulo, usados, minimo = 1, tiposExcluidos = ['hidden', 'file'], rotulosCache, camposCache) {
     const alvo = normalizarTexto(rotulo);
     const candidatosRotulo = rotulosCache || coletarRotulosDoFormulario();
-    const todosOsCampos = camposCache || Array.from(document.querySelectorAll('input, select, textarea'));
+    const todosOsCampos = camposCache || Array.from(document.querySelectorAll('input:not([type="hidden"]), select, textarea'));
 
     for (const { el: labelEl, texto } of candidatosRotulo) {
       if (texto !== alvo && !(texto.startsWith(alvo) && texto.length - alvo.length <= 3)) continue;
@@ -640,12 +1222,10 @@
     return [];
   }
 
+  // Atalho pra quando você só precisa de UM campo (a maioria dos casos) —
+  // por baixo usa a mesma busca geométrica de encontrarCamposDoRotulo.
   function encontrarInputPeloRotulo(rotulo, usados, rotulosCache, camposCache) {
     return encontrarCamposDoRotulo(rotulo, usados, 1, undefined, rotulosCache, camposCache)[0] || null;
-  }
-
-  async function esperar(ms) {
-    return new Promise((r) => setTimeout(r, ms));
   }
 
   // Mesma lógica geométrica de encontrarCamposDoRotulo, mas procurando a CAIXA
@@ -671,61 +1251,48 @@
     return null;
   }
 
-  // Clica no combobox pra abrir a lista, acha a opção cujo texto bate com o
-  // valor desejado (ex: "PIX" bate com "45 - PIX") e clica nela.
+  // Acha, entre as opções abertas de um dropdown, a que bate com o valor
+  // desejado (ex: "PIX" bate com "45 - PIX"). Devolve o elemento ou null.
+  function acharOpcaoDropdown(alvo) {
+    const opcoes = document.querySelectorAll('.ant-select-dropdown-menu-item, li[role="menuitem"]');
+    for (const li of opcoes) {
+      if (!estaVisivel(li)) continue;
+      const t = normalizarTexto(li.textContent || li.getAttribute('title') || '');
+      if (t === alvo || t.includes(alvo)) return li;
+    }
+    return null;
+  }
+
+  // Clica no combobox pra abrir a lista, acha a opção certa e clica nela.
+  // Em vez de "espera 200ms e torce", fica checando a cada 25ms se a opção já
+  // apareceu (até 1,4s) — resolve na hora que o dropdown renderiza, e ainda
+  // aguenta um PC lento sem precisar aumentar número nenhum.
   async function selecionarOpcaoCombobox(combobox, valorDesejado) {
     const alvo = normalizarTexto(valorDesejado);
 
     combobox.focus();
     combobox.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
     combobox.click();
-    await esperar(200);
 
-    const opcoes = Array.from(document.querySelectorAll('.ant-select-dropdown-menu-item, li[role="menuitem"]'))
-      .filter((li) => estaVisivel(li));
-
-    const opcao = opcoes.find((li) => {
-      const t = normalizarTexto(li.textContent || li.getAttribute('title') || '');
-      return t === alvo || t.includes(alvo);
-    });
-
+    const opcao = await aguardarCondicao(() => acharOpcaoDropdown(alvo), { timeout: 1400 });
     if (!opcao) {
       document.body.click(); // fecha o dropdown pra não atrapalhar o próximo campo
       return false;
     }
 
     opcao.click();
-    await esperar(150);
+    // Espera as opções sumirem da tela antes de seguir pro próximo campo
+    // (dropdown aberto por cima do próximo rótulo atrapalha a busca dele).
+    await aguardarCondicao(() => !acharOpcaoDropdown(''), { timeout: 400 });
     return true;
   }
 
-  async function definirValorNativo(campo, valor) {
-    if (!valor) return false;
-
-    // Este Portal OA roda no motor Weaver — os campos (id="fieldNNNNNN") têm uma
-    // validação própria que IGNORA mudanças feitas direto no DOM. O Weaver expõe
-    // uma API global (WfForm.changeFieldValue) feita exatamente pra scripts externos
-    // mudarem valores respeitando essa validação — é o caminho certo aqui.
-    //
-    // IMPORTANTE: Tampermonkey roda o script num "mundo" JS isolado da página por
-    // segurança — window.WfForm daqui NÃO é o WfForm de verdade da página (fica
-    // sempre undefined). Precisa usar unsafeWindow pra pegar o objeto real da página.
-    const wf = typeof unsafeWindow !== 'undefined' ? unsafeWindow.WfForm : window.WfForm;
-    if (wf && typeof wf.changeFieldValue === 'function' && campo.id) {
-      try {
-        wf.changeFieldValue(campo.id, { value: valor });
-        await esperar(80);
-        const atual = document.getElementById(campo.id);
-        if (atual && String(atual.value) === String(valor)) return true;
-        console.warn(`WfForm.changeFieldValue não confirmou. Campo: ${campo.id} | Esperado: "${valor}" | Ficou: "${atual ? atual.value : '(campo sumiu)'}"`);
-      } catch (e) {
-        console.warn(`WfForm.changeFieldValue deu erro no campo ${campo.id}:`, e);
-      }
-    } else {
-      console.warn(`WfForm não encontrado na página (unsafeWindow.WfForm) para o campo ${campo.id}.`);
-    }
-
-    // Fallback (só roda se não houver WfForm nesta página, ex. formulário fora do Weaver)
+  // Caminho usado SÓ quando não existe WfForm nesta página (ex: formulário fora
+  // do Weaver). Seta o valor direto no DOM via setter nativo + dispara os eventos
+  // que um React/Ant Design normal escuta. Dentro do Weaver isso não é confiável
+  // (ver comentário em definirValorNativo), por isso fica isolado aqui e só é
+  // chamado num cenário específico, não como "última tentativa" genérica.
+  function definirValorViaDom(campo, valor) {
     if (campo.tagName === 'SELECT') {
       const alvo = normalizarTexto(valor);
       const opcao = Array.from(campo.options).find((o) => normalizarTexto(o.text) === alvo || normalizarTexto(o.text).includes(alvo));
@@ -747,6 +1314,50 @@
       return false;
     }
     return true;
+  }
+
+  async function definirValorNativo(campo, valor) {
+    if (!valor) return false;
+
+    // Este Portal OA roda no motor Weaver — os campos (id="fieldNNNNNN") têm uma
+    // validação própria que IGNORA mudanças feitas direto no DOM. O Weaver expõe
+    // uma API global (WfForm.changeFieldValue) feita exatamente pra scripts externos
+    // mudarem valores respeitando essa validação — é o caminho certo aqui.
+    //
+    // IMPORTANTE: Tampermonkey roda o script num "mundo" JS isolado da página por
+    // segurança — window.WfForm daqui NÃO é o WfForm de verdade da página (fica
+    // sempre undefined). Precisa usar unsafeWindow pra pegar o objeto real da página.
+    const wf = typeof unsafeWindow !== 'undefined' ? unsafeWindow.WfForm : window.WfForm;
+
+    // Sem WfForm nesta página: só resta tentar via DOM direto.
+    if (!wf || typeof wf.changeFieldValue !== 'function' || !campo.id) {
+      console.warn(`WfForm não encontrado na página (unsafeWindow.WfForm) para o campo ${campo.id}.`);
+      return definirValorViaDom(campo, valor);
+    }
+
+    try {
+      wf.changeFieldValue(campo.id, { value: valor });
+      // Confirma assim que o Weaver aplicar (checa a cada 20ms, até 400ms).
+      // Rebusca o campo pelo id a cada tentativa: o Weaver pode re-renderizar o
+      // input depois do changeFieldValue, e a variável "campo" ficaria apontando
+      // pra um elemento que já saiu da tela.
+      const ok = await aguardarCondicao(() => {
+        const atual = document.getElementById(campo.id);
+        return atual && String(atual.value) === String(valor);
+      }, { timeout: 400, intervalo: 20 });
+      if (ok) return true;
+      const atual = document.getElementById(campo.id);
+      // NÃO cai para definirValorViaDom aqui: como o Weaver ignora mudanças
+      // diretas no DOM (comentário acima), isso só daria um "preenchido" falso
+      // — o campo pareceria certo no console mas continuaria vazio/errado pro
+      // Weaver de verdade. Melhor reportar como não encontrado, pra você
+      // preencher esse campo manualmente e a gente investigar o porquê.
+      console.warn(`WfForm.changeFieldValue não confirmou. Campo: ${campo.id} | Esperado: "${valor}" | Ficou: "${atual ? atual.value : '(campo sumiu)'}"`);
+      return false;
+    } catch (e) {
+      console.warn(`WfForm.changeFieldValue deu erro no campo ${campo.id}:`, e);
+      return false;
+    }
   }
 
   // Print fixo do código do município (IBGE) que precisa ir no campo de
@@ -778,6 +1389,11 @@
     return true;
   }
 
+  // Descobre se a página atual é o formulário MEI (PJ) ou TAC (PF) — cada um
+  // tem um mapa de campos diferente (FORM_FIELD_MAP_MEI / FORM_FIELD_MAP_TAC).
+  // 1ª tentativa: o workflowid na URL (mais confiável). 2ª tentativa (reforço):
+  // procurar o título do formulário no texto da página, caso a J&T troque o
+  // workflowid e a gente esqueça de atualizar CONFIG.workflowIds.
   function detectarTipoFormulario() {
     const url = window.location.href;
     if (url.includes(`workflowid=${CONFIG.workflowIds.MEI}`)) return 'MEI';
@@ -793,8 +1409,10 @@
   async function preencherFormulario(dados, anexos, aoAtualizarStatus) {
     const tipo = detectarTipoFormulario();
     if (!tipo) {
-      alert('Não consegui identificar se essa página é o formulário MEI (PJ) ou TAC (PF). Confirme se está na tela certa do Portal OA.');
-      return { preenchidos: [], naoEncontrados: [] };
+      return {
+        erro: 'Não consegui identificar se a página é MEI (PJ) ou TAC (PF). Confirme que está na tela certa do Portal.',
+        preenchidos: [], naoEncontrados: [],
+      };
     }
 
     const mapa = tipo === 'TAC' ? FORM_FIELD_MAP_TAC : FORM_FIELD_MAP_MEI;
@@ -860,7 +1478,41 @@
       }
     }
 
+    // Caso especial: "Tipos de serviços/materiais" — ver ROTULOS_TIPO_SERVICO.
+    // Testa os rótulos conhecidos um a um; pra cada rótulo, primeiro tenta como
+    // lista pra selecionar, depois como caixa de texto livre — usa o que achar
+    // primeiro na tela. Assim continua funcionando não importa qual das duas
+    // versões o Portal estiver mostrando no momento.
+    if (mapa.tipoServico) {
+      let achouTipoServico = false;
+      for (const rotuloTentativa of ROTULOS_TIPO_SERVICO) {
+        const combo = encontrarComboboxDoRotulo(rotuloTentativa, usados, rotulosCache, comboboxCache);
+        if (combo) {
+          const ok = await selecionarOpcaoCombobox(combo, valores.tipoServico);
+          usados.add(combo);
+          if (ok) preenchidos.push(`${rotuloTentativa} (lista: "${valores.tipoServico}")`);
+          else naoEncontrados.push(`${rotuloTentativa} (opção "${valores.tipoServico}" não encontrada na lista)`);
+          achouTipoServico = true;
+          break;
+        }
+        const campoTexto = encontrarInputPeloRotulo(rotuloTentativa, usados, rotulosCache, camposCache);
+        if (campoTexto) {
+          const ok = await definirValorNativo(campoTexto, valores.tipoServicoTextoLivre);
+          if (ok) {
+            usados.add(campoTexto);
+            preenchidos.push(`${rotuloTentativa} (texto: "${valores.tipoServicoTextoLivre}")`);
+          } else {
+            naoEncontrados.push(`${rotuloTentativa} (texto livre, falhou)`);
+          }
+          achouTipoServico = true;
+          break;
+        }
+      }
+      if (!achouTipoServico) naoEncontrados.push('Tipos de serviços/materiais (não encontrado nem como lista nem como texto)');
+    }
+
     for (const [chave, rotulo] of Object.entries(mapa)) {
+      if (chave === 'tipoServico') continue; // já tratado acima (caso especial)
       if (CAMPOS_DUAS_CAIXAS.has(chave)) continue; // já tratado acima (telefone/contaCorrente)
       const valor = valores[chave];
       if (!valor) continue;
@@ -914,131 +1566,549 @@
   let dadosAtuais = null;
   let anexosAtuais = null;
 
-  // Cor do padrão J&T Express (vermelho/branco)
-  const COR_VERMELHO = '#c8102e';
+  // Paleta enxuta: vermelho J&T só no cabeçalho/CTA; o resto é neutro. Cores de
+  // alerta dessaturadas, usadas só no texto e numa barrinha à esquerda.
+  const COR = {
+    marca: '#c8102e', verde: '#2e7d47',
+    ok: '#15803d', warn: '#a16207', erro: '#b3261e', info: '#475569',
+    texto: '#24292f', fraco: '#6b7280', borda: '#e8e9ec', fundoFraco: '#fafbfc',
+  };
+  const CHAVE_MINIMIZADO = 'jt_painel_minimizado';
 
-  // Estilo compartilhado dos botões secundários (documentos, colar print) —
-  // mesma paleta clara do resto do painel, só muda a cor da borda/texto.
-  const ESTILO_BOTAO_SECUNDARIO = (cor) => `display:block; width:100%; margin-top:6px; padding:7px;
-    border:1px solid ${cor}; border-radius:6px; background:#fff; color:${cor}; font-size:12.5px; cursor:pointer;`;
+  // Grupos da prévia dos dados encontrados. Rótulos amigáveis (não a chave
+  // interna) e origem de cada bloco, pra você saber no que confiar.
+  const PREVIEW_GRUPOS = [
+    { titulo: 'Motorista', origem: 'Base', campos: [
+      ['nomeCompleto', 'Nome'], ['cpf', 'CPF'], ['telefone', 'Telefone'], ['email', 'E-mail'],
+      ['baseHub', 'Base / Hub'], ['tipoPix', 'Tipo PIX'], ['chavePix', 'Chave PIX'],
+    ] },
+    { titulo: 'Empresa', origem: 'Receita', campos: [
+      ['cnpj', 'CNPJ'], ['razaoSocial', 'Razão social'], ['nomeFantasia', 'Nome fantasia'],
+      ['endereco', 'Endereço'], ['bairro', 'Bairro / Mun.'], ['cep', 'CEP'],
+    ] },
+    { titulo: 'Banco', origem: 'do comprovante — confira', campos: [
+      ['banco', 'Banco'], ['agencia', 'Agência'], ['contaCorrente', 'Conta'], ['digitoConta', 'Dígito'],
+    ] },
+  ];
+  const DOCS_PREVIEW = [
+    { chave: 'comprovanteResidencia', rotulo: 'Residência' },
+    { chave: 'documentoMotorista', rotulo: 'CNH' },
+    { chave: 'comprovantePisOuMei', rotulo: 'PIS' },
+    { chave: 'comprovanteBancario', rotulo: 'Banco' },
+  ];
+  // status(msg, 'ok'|'warn'|'erro'|'neutro') — aceita também os hex antigos.
+  const MAPA_TOM = {
+    '#1a7d3a': 'ok', '#b45309': 'warn', '#c0392b': 'erro', '#c8102e': 'erro', '#666': 'neutro', '': 'neutro',
+  };
+
+  const ESTILOS_PAINEL = `
+    #jt-autofill-painel{position:fixed;top:56px;right:18px;width:300px;z-index:2147483647;background:#fff !important;
+      color:${COR.texto} !important;border:1px solid ${COR.borda};border-radius:10px;box-shadow:0 6px 22px rgba(20,22,28,.14);
+      overflow:hidden;font:13px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif !important;
+      user-select:none;-webkit-user-select:none;}
+    #jt-autofill-painel *{box-sizing:border-box !important;font-family:inherit !important;}
+    #jt-autofill-painel input{user-select:text;-webkit-user-select:text;}
+    #jt-autofill-painel .jt-hdr{display:flex;align-items:center;justify-content:space-between;gap:8px;
+      background:${COR.marca} !important;color:#fff !important;padding:9px 12px;cursor:pointer;user-select:none;}
+    #jt-autofill-painel .jt-hdr-t{display:flex;align-items:center;gap:8px;font-weight:600;font-size:13px;}
+    #jt-autofill-painel .jt-badge{display:inline-flex;align-items:center;justify-content:center;width:20px;height:20px;
+      border-radius:50%;background:#fff;color:${COR.marca};font:800 8px/1 Arial;flex:none;}
+    #jt-autofill-painel .jt-ico{background:transparent;border:0;color:#fff;width:20px;height:20px;font-size:14px;
+      line-height:1;cursor:pointer;opacity:.85;}
+    #jt-autofill-painel .jt-ico:hover{opacity:1;}
+    /* O conteúdo nunca passa da tela: a lista de dados encolhe/rola, os botões
+       ficam sempre visíveis (flex-direction:column + a caixinha é a única que cede). */
+    #jt-autofill-painel .jt-body{padding:11px;}
+    #jt-autofill-painel .jt-body[data-tela="principal"]{display:flex;flex-direction:column;
+      max-height:calc(100vh - 112px);overflow:hidden;}
+    #jt-autofill-painel .jt-body[data-tela="principal"]>*{flex:none;}
+    #jt-autofill-painel .jt-body[data-tela="principal"]>#jt-preview{flex:0 1 auto;min-height:0;}
+    #jt-autofill-painel .jt-body[data-tela="config"]{max-height:calc(100vh - 112px);overflow-y:auto;}
+    #jt-autofill-painel.jt-min .jt-conteudo{display:none;}
+    #jt-autofill-painel label.jt-lbl{display:block;font-size:11px;font-weight:600;color:${COR.fraco};margin-bottom:4px;}
+    #jt-autofill-painel input.jt-inp{width:100%;padding:8px 10px;border:1px solid #d5d8dd;border-radius:7px;font-size:13px;
+      color:${COR.texto} !important;background:#fff !important;transition:border-color .12s,box-shadow .12s;}
+    #jt-autofill-painel input.jt-inp::placeholder{color:#a2a8b0;}
+    #jt-autofill-painel input.jt-inp:focus{outline:0;border-color:#9aa0a8;box-shadow:0 0 0 3px rgba(107,114,128,.12);}
+    #jt-autofill-painel input.jt-inp.jt-ok{border-color:${COR.verde};}
+    /* Botões: proporção original, todos do mesmo tamanho (o ghost só muda a cor). */
+    #jt-autofill-painel .jt-btn{width:100%;padding:9px;border:0;border-radius:7px;font-size:13px;font-weight:600;cursor:pointer;
+      text-align:center;transition:filter .12s;}
+    #jt-autofill-painel .jt-btn:hover:not(:disabled){filter:brightness(1.06);}
+    #jt-autofill-painel .jt-btn:disabled{opacity:.5;cursor:not-allowed;}
+    #jt-autofill-painel .jt-btn-marca{background:${COR.marca} !important;color:#fff !important;}
+    #jt-autofill-painel .jt-btn-ok{background:${COR.verde} !important;color:#fff !important;}
+    #jt-autofill-painel .jt-btn-ghost{background:#fff !important;border:1px solid ${COR.borda};color:${COR.fraco} !important;}
+    #jt-autofill-painel .jt-auto{display:flex;align-items:center;gap:6px;font-size:11px;color:${COR.fraco};cursor:pointer;user-select:none;}
+    #jt-autofill-painel .jt-auto input{width:13px;height:13px;margin:0;cursor:pointer;accent-color:${COR.marca};}
+    #jt-autofill-painel .jt-status{font-size:11.5px;margin-top:7px;min-height:14px;display:flex;align-items:center;gap:6px;color:${COR.fraco};}
+    #jt-autofill-painel .jt-status-ok{color:${COR.ok};} #jt-autofill-painel .jt-status-warn{color:${COR.warn};}
+    #jt-autofill-painel .jt-status-erro{color:${COR.erro};}
+    #jt-autofill-painel .jt-spin{width:11px;height:11px;border:2px solid currentColor;border-right-color:transparent;
+      border-radius:50%;animation:jt-rot .65s linear infinite;flex:none;}
+    @keyframes jt-rot{to{transform:rotate(360deg);}}
+    /* A "caixinha" dos dados: recolhível pelo cabeçalho, só ela cede espaço/rola. */
+    #jt-autofill-painel .jt-card{border:1px solid #d3d6db;border-radius:8px;margin-top:7px;overflow:hidden;background:#fff;
+      user-select:none;-webkit-user-select:none;display:flex;flex-direction:column;min-height:0;}
+    #jt-autofill-painel .jt-card-h{flex:none;width:100%;text-align:left;background:${COR.fundoFraco};border:0;
+      border-bottom:1px solid ${COR.borda};padding:6px 10px;font-size:10px;font-weight:700;letter-spacing:.3px;color:#8b929e;
+      cursor:pointer;display:flex;align-items:center;justify-content:space-between;}
+    #jt-autofill-painel .jt-caret{transition:transform .15s;font-size:9px;}
+    #jt-autofill-painel .jt-card.jt-colapsado .jt-card-h{border-bottom:0;}
+    #jt-autofill-painel .jt-card.jt-colapsado .jt-scroll,#jt-autofill-painel .jt-card.jt-colapsado .jt-alert{display:none;}
+    #jt-autofill-painel .jt-card.jt-colapsado .jt-caret{transform:rotate(-90deg);}
+    #jt-autofill-painel .jt-scroll{flex:1 1 auto;min-height:0;overflow-y:auto;max-height:42vh;}
+    #jt-autofill-painel .jt-alert{flex:none;}
+    #jt-autofill-painel .jt-grp+.jt-grp,#jt-autofill-painel .jt-scroll+.jt-alert,#jt-autofill-painel .jt-alert+.jt-alert{border-top:1px solid ${COR.borda};}
+    #jt-autofill-painel .jt-grp-h{display:flex;align-items:baseline;justify-content:space-between;gap:8px;padding:3px 10px;
+      background:${COR.fundoFraco};font-size:10px;font-weight:600;color:#9198a3;}
+    #jt-autofill-painel .jt-grp-h em{font-weight:400;font-style:normal;color:#b3b8c0;}
+    #jt-autofill-painel .jt-row{display:flex;align-items:baseline;gap:8px;padding:2px 10px;cursor:pointer;line-height:1.35;}
+    #jt-autofill-painel .jt-row:hover{background:${COR.fundoFraco};}
+    #jt-autofill-painel .jt-row-k{flex:none;width:80px;font-size:10.5px;color:${COR.fraco};}
+    #jt-autofill-painel .jt-row-v{flex:1;font-size:12px;color:${COR.texto};word-break:break-word;}
+    #jt-autofill-painel .jt-row-c{flex:none;opacity:0;font-size:10.5px;color:#a2a8b0;white-space:nowrap;}
+    #jt-autofill-painel .jt-row:hover .jt-row-c{opacity:1;}
+    #jt-autofill-painel .jt-alert{padding:5px 10px 5px 9px;font-size:10.5px;line-height:1.35;border-left:3px solid #cbd0d8;color:${COR.fraco};}
+    #jt-autofill-painel .jt-alert-ok{border-left-color:${COR.ok};color:${COR.ok};}
+    #jt-autofill-painel .jt-alert-warn{border-left-color:${COR.warn};color:${COR.warn};}
+    #jt-autofill-painel .jt-alert-erro{border-left-color:${COR.erro};color:${COR.erro};}
+    #jt-autofill-painel .jt-alert-info{border-left-color:#cbd0d8;color:${COR.info};}
+    /* Botões de documento + "Colar print": largura igual, FORA da caixinha, sempre visíveis. */
+    #jt-autofill-painel .jt-docs{display:flex;gap:6px;}
+    #jt-autofill-painel .jt-doc{flex:1;text-align:center;white-space:nowrap;border:1px solid #d3d6db;background:#fff;
+      color:${COR.texto};border-radius:7px;padding:9px 4px;font-size:12px;font-weight:500;cursor:pointer;transition:border-color .12s,background .12s;}
+    #jt-autofill-painel .jt-doc:hover:not(:disabled){border-color:#9aa0a8;background:${COR.fundoFraco};}
+    #jt-autofill-painel .jt-doc:disabled{opacity:.5;cursor:not-allowed;}
+    #jt-autofill-painel .jt-doc-larga{display:block;width:100%;white-space:normal;line-height:1.25;font-size:12.5px;}
+    #jt-autofill-painel .jt-stack>*+*{margin-top:6px;}
+    #jt-autofill-painel .jt-hint{font-size:11px;color:${COR.fraco};line-height:1.45;}
+    #jt-autofill-painel details.jt-adv{border-top:1px solid ${COR.borda};padding-top:8px;}
+    #jt-autofill-painel details.jt-adv summary{font-size:11.5px;color:${COR.fraco};cursor:pointer;list-style:none;}
+    #jt-autofill-painel details.jt-adv summary::-webkit-details-marker{display:none;}
+    #jt-autofill-painel details.jt-adv[open] summary{margin-bottom:8px;}
+    #jt-autofill-painel .jt-toast{position:absolute;left:12px;right:12px;bottom:12px;background:${COR.texto};color:#fff;font-size:11.5px;
+      padding:7px 10px;border-radius:6px;text-align:center;opacity:0;pointer-events:none;transition:opacity .18s;}
+  `;
+
+  // Monta a prévia. Devolve { preview, docs }:
+  //  - preview: a "caixinha" com a lista de dados (só ela rola) + os alertas.
+  //  - docs: os botões grandes de documento, que ficam FORA da caixinha.
+  function montarPreview(dados, alertas, anexos) {
+    const linha = (rot, val) => {
+      const v = String(val);
+      return `<div class="jt-row" data-copiar="${escaparHtml(v)}" title="Clique para copiar">`
+        + `<span class="jt-row-k">${escaparHtml(rot)}</span>`
+        + `<span class="jt-row-v">${escaparHtml(v)}</span>`
+        + '<span class="jt-row-c">copiar</span></div>';
+    };
+    let grupos = '';
+    for (const g of PREVIEW_GRUPOS) {
+      const linhas = g.campos.filter(([k]) => dados[k]).map(([k, rot]) => linha(rot, dados[k])).join('');
+      if (!linhas) continue;
+      grupos += `<div class="jt-grp"><div class="jt-grp-h"><span>${g.titulo}</span><em>${escaparHtml(g.origem)}</em></div>${linhas}</div>`;
+    }
+    let alertasHtml = alertas.map((a) => `<div class="jt-alert jt-alert-${a.tom}">${escaparHtml(a.texto)}</div>`).join('');
+
+    const docsDisponiveis = DOCS_PREVIEW.filter((d) => anexos[d.chave] && anexos[d.chave].length);
+    let docs = '';
+    if (docsDisponiveis.length) {
+      docs = docsDisponiveis.map((d) => `<button class="jt-doc" data-chave="${d.chave}">${escaparHtml(d.rotulo)}</button>`).join('');
+    } else {
+      alertasHtml += '<div class="jt-alert jt-alert-warn">Nenhum documento anexado na Base.</div>';
+    }
+
+    const cabecalho = '<button class="jt-card-h" data-act="toggle-dados" title="Mostrar/ocultar os dados">'
+      + 'DADOS ENCONTRADOS<span class="jt-caret">▼</span></button>';
+    return { preview: `${cabecalho}<div class="jt-scroll">${grupos}</div>${alertasHtml}`, docs };
+  }
 
   function criarPainel() {
+    if (document.getElementById('jt-autofill-painel')) return; // não duplica
+
     const painel = document.createElement('div');
     painel.id = 'jt-autofill-painel';
-    painel.style.cssText = `
-      position: fixed; top: 80px; right: 20px; width: 290px; z-index: 2147483647;
-      background: #fff; color: #24292f; font: 13px/1.45 -apple-system, Segoe UI, Arial, sans-serif;
-      border-radius: 8px; box-shadow: 0 4px 18px rgba(0,0,0,.18); overflow: hidden;
-      border: 1px solid #e2e2e2;
-    `;
     painel.innerHTML = `
-      <div id="jt-header" style="display:flex; align-items:center; justify-content:space-between;
-        background:${COR_VERMELHO}; color:#fff; padding:9px 12px; cursor:pointer; user-select:none;">
-        <div style="display:flex; align-items:center; gap:8px;">
-          <span style="display:inline-flex; align-items:center; justify-content:center; width:20px; height:20px;
-            border-radius:50%; background:#fff; color:${COR_VERMELHO}; font:800 8px/1 Arial;">J&T</span>
-          <strong style="font-size:13px; font-weight:600;">Preencher OA — Cadastro LM</strong>
+      <style>${ESTILOS_PAINEL}</style>
+      <div class="jt-hdr">
+        <span class="jt-hdr-t"><span class="jt-badge">J&amp;T</span>Preencher OA</span>
+        <span style="display:flex;gap:6px;">
+          <button class="jt-ico" data-act="config" title="Configuração">&#9881;</button>
+          <button class="jt-ico" data-act="min" title="Minimizar">&minus;</button>
+        </span>
+      </div>
+      <div class="jt-conteudo">
+        <div class="jt-body jt-stack" data-tela="principal">
+          <input id="jt-cpf" class="jt-inp" inputmode="numeric" autocomplete="off" placeholder="CPF do motorista (com ou sem pontos)">
+          <button id="jt-buscar" class="jt-btn jt-btn-marca">Buscar na Base</button>
+          <label class="jt-auto"><input type="checkbox" id="jt-auto"> Ao achar, já preenche e cola o Código Município</label>
+          <div id="jt-status" class="jt-status"></div>
+          <div id="jt-preview" class="jt-card" style="display:none;"></div>
+          <div id="jt-docs-bar" class="jt-docs" style="display:none;"></div>
+          <button id="jt-imagem-comentario" class="jt-doc jt-doc-larga" style="display:none;">Colar print do Código Município</button>
+          <button id="jt-preencher" class="jt-btn jt-btn-ok" style="display:none;">Preencher formulário</button>
         </div>
-        <button id="jt-minimizar" title="Minimizar" style="background:transparent; border:0; color:#fff; font-size:15px; font-weight:700; cursor:pointer; line-height:1; width:18px;">&minus;</button>
+        <div class="jt-body" data-tela="config" style="display:none;"></div>
       </div>
-      <div id="jt-corpo" style="padding:12px;">
-        <input id="jt-cpf" placeholder="CPF do motorista" style="width:100%; box-sizing:border-box; padding:7px 8px; border-radius:6px; border:1px solid #d0d0d0; margin-bottom:8px; font-size:13px;">
-        <button id="jt-buscar" style="width:100%; padding:8px; border:0; border-radius:6px; background:${COR_VERMELHO}; color:#fff; font-weight:600; font-size:13px; cursor:pointer;">Buscar na Base</button>
-        <div id="jt-status" style="min-height:16px; font-size:12px; color:#666; margin-top:8px;"></div>
-        <div id="jt-preview" style="display:none; background:#f7f7f8; border:1px solid #ececec; border-radius:6px; padding:9px; margin-top:6px; max-height:170px; overflow:auto; font-size:12px; line-height:1.6;"></div>
-        <button id="jt-preencher" style="width:100%; padding:8px; margin-top:8px; border:0; border-radius:6px; background:#1a7d3a; color:#fff; font-weight:600; font-size:13px; cursor:pointer; display:none;">Preencher formulário</button>
-        <hr style="border:0; border-top:1px solid #ececec; margin:12px 0 10px;">
-        <button id="jt-imagem-comentario" style="${ESTILO_BOTAO_SECUNDARIO(COR_VERMELHO)}">Colar print do Código Município</button>
-      </div>
+      <div class="jt-toast" id="jt-toast"></div>
     `;
     document.body.appendChild(painel);
 
-    const corpo = painel.querySelector('#jt-corpo');
-    const btnMinimizar = painel.querySelector('#jt-minimizar');
+    const corpo = painel.querySelector('[data-tela="principal"]');
+    const configTela = painel.querySelector('[data-tela="config"]');
 
-    // Lembra se o painel estava minimizado — não precisa reabrir toda vez
-    // que a página recarrega (o que acontece toda hora nesse fluxo).
-    const CHAVE_MINIMIZADO = 'jt_painel_minimizado';
-    if (GM_getValue(CHAVE_MINIMIZADO, false)) {
-      corpo.style.display = 'none';
-      btnMinimizar.innerHTML = '&plus;';
+    const els = {
+      status: painel.querySelector('#jt-status'),
+      preview: painel.querySelector('#jt-preview'),
+      docsBar: painel.querySelector('#jt-docs-bar'),
+      cpf: painel.querySelector('#jt-cpf'),
+      buscar: painel.querySelector('#jt-buscar'),
+      auto: painel.querySelector('#jt-auto'),
+      preencher: painel.querySelector('#jt-preencher'),
+      imagemComentario: painel.querySelector('#jt-imagem-comentario'),
+      toast: painel.querySelector('#jt-toast'),
+    };
+
+    // Minimizar (lembra o estado). O painel fica fixo no canto — não arrasta.
+    function toggleMin(forcar) {
+      const min = typeof forcar === 'boolean' ? forcar : !painel.classList.contains('jt-min');
+      painel.classList.toggle('jt-min', min);
+      const b = painel.querySelector('[data-act="min"]');
+      if (b) b.innerHTML = min ? '&plus;' : '&minus;';
+      GM_setValue(CHAVE_MINIMIZADO, min);
     }
-    painel.querySelector('#jt-header').onclick = () => {
-      const minimizado = corpo.style.display === 'none';
-      corpo.style.display = minimizado ? 'block' : 'none';
-      btnMinimizar.innerHTML = minimizado ? '&minus;' : '&plus;';
-      GM_setValue(CHAVE_MINIMIZADO, !minimizado);
+    if (GM_getValue(CHAVE_MINIMIZADO, false)) toggleMin(true);
+
+    painel.querySelector('.jt-hdr').addEventListener('click', (e) => {
+      const b = e.target.closest('button[data-act]');
+      if (b) {
+        e.stopPropagation();
+        if (b.dataset.act === 'config' && !ocupado) toggleConfig();
+        else if (b.dataset.act === 'min') toggleMin();
+        return;
+      }
+      toggleMin(); // clique no cabeçalho (fora dos botões) minimiza/expande
+    });
+    function toggleConfig() {
+      if (configTela.style.display === 'block') fecharConfiguracao();
+      else abrirConfiguracao();
+    }
+
+    // --- status, copiar, toast ---
+    const status = (msg, tomOuCor = 'neutro', opts = {}) => {
+      if (!els.status) return;
+      const tom = MAPA_TOM[tomOuCor] || (['ok', 'warn', 'erro', 'neutro'].includes(tomOuCor) ? tomOuCor : 'neutro');
+      els.status.className = `jt-status jt-status-${tom}`;
+      els.status.innerHTML = (opts.spin ? '<span class="jt-spin"></span>' : '') + `<span>${escaparHtml(msg)}</span>`;
     };
 
-    const status = (msg, cor = '#666') => {
-      const el = document.getElementById('jt-status');
-      el.textContent = msg;
-      el.style.color = cor;
-    };
+    let toastTimer = null;
+    function toast(msg) {
+      els.toast.textContent = msg;
+      els.toast.style.opacity = '1';
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => { els.toast.style.opacity = '0'; }, 1600);
+    }
+    async function copiar(texto) {
+      const t = String(texto == null ? '' : texto);
+      let ok = false;
+      try { await navigator.clipboard.writeText(t); ok = true; } catch (e) { /* tenta o fallback */ }
+      if (!ok) {
+        try {
+          const ta = document.createElement('textarea');
+          ta.value = t; ta.style.cssText = 'position:fixed;top:-999px;opacity:0';
+          document.body.appendChild(ta); ta.focus(); ta.select();
+          ok = document.execCommand('copy');
+          ta.remove();
+        } catch (e) { ok = false; }
+      }
+      toast(ok ? `Copiado: ${t.length > 26 ? `${t.slice(0, 26)}…` : t}` : 'Não deu pra copiar');
+    }
 
-    const campoCpf = document.getElementById('jt-cpf');
-    const btnBuscar = document.getElementById('jt-buscar');
-    campoCpf.focus();
-    campoCpf.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') btnBuscar.click();
+    // Cliques na área de resultados (delegado no corpo, uma vez só):
+    // cabeçalho -> recolhe/expande a caixinha; linha -> copia; doc -> abre.
+    corpo.addEventListener('click', (e) => {
+      if (e.target.closest('[data-act="toggle-dados"]')) {
+        els.preview.classList.toggle('jt-colapsado');
+        return;
+      }
+      const row = e.target.closest('.jt-row[data-copiar]');
+      if (row) { copiar(row.getAttribute('data-copiar')); return; }
+      const doc = e.target.closest('.jt-doc[data-chave]');
+      if (doc && anexosAtuais && anexosAtuais[doc.dataset.chave]) abrirAnexo(anexosAtuais[doc.dataset.chave][0]);
     });
 
+    // --- trava contra clique duplo / operações concorrentes ---
+    let ocupado = false;
+    function setOcupado(v) {
+      ocupado = v;
+      els.buscar.disabled = v || !configEstaCompleta();
+      els.preencher.disabled = v;
+      els.imagemComentario.disabled = v;
+    }
+
+    // --- máscara de CPF ---
+    function formatarCpf(str) {
+      const d = apenasDigitos(str).slice(0, 11);
+      if (d.length > 9) return `${d.slice(0, 3)}.${d.slice(3, 6)}.${d.slice(6, 9)}-${d.slice(9)}`;
+      if (d.length > 6) return `${d.slice(0, 3)}.${d.slice(3, 6)}.${d.slice(6)}`;
+      if (d.length > 3) return `${d.slice(0, 3)}.${d.slice(3)}`;
+      return d;
+    }
+
+    const campoCpf = els.cpf;
+    const btnBuscar = els.buscar;
+
+    // Modo automático: ao achar o motorista, já preenche o formulário e cola o
+    // Código Município — sem clique nenhum. Lembra a escolha. (padrão: ligado)
+    els.auto.checked = GM_getValue('jt_auto', true);
+    els.auto.addEventListener('change', () => GM_setValue('jt_auto', els.auto.checked));
+
+    let ultimoCpfBuscado = '';
+    campoCpf.addEventListener('input', () => {
+      const d = apenasDigitos(campoCpf.value);
+      campoCpf.value = formatarCpf(d);
+      campoCpf.classList.toggle('jt-ok', d.length === 11);
+      // Chegou nos 11 dígitos (digitou ou colou) -> busca sozinho, sem apertar o botão.
+      if (d.length < 11) {
+        ultimoCpfBuscado = '';
+      } else if (d.length === 11 && d !== ultimoCpfBuscado && !ocupado) {
+        ultimoCpfBuscado = d;
+        btnBuscar.click();
+      }
+    });
+    campoCpf.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && !ocupado) btnBuscar.click();
+    });
+    painel.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && configTela.style.display === 'block' && !ocupado) fecharConfiguracao();
+    });
+
+    // ------------------------------------------------------------------
+    // Tela ⚙️ Configuração — troca o link da planilha (e, em avançado, o resto)
+    // ------------------------------------------------------------------
+    function resumoPlanilhaAtual() {
+      if (CONFIG.feishu.appToken) return 'planilha (link de Base) já configurada';
+      if (CONFIG.feishu.wikiNodeToken === CONFIG_PADRAO.feishu.wikiNodeToken) return 'usando a planilha padrão do script';
+      if (CONFIG.feishu.wikiNodeToken) return 'planilha (link de Wiki) já configurada';
+      return 'nenhuma planilha configurada';
+    }
+
+    function abrirConfiguracao() {
+      const local = lerConfigLocal();
+      const est = (v) => escaparHtml(v || '');
+      configTela.innerHTML = `
+        <div style="font-weight:700;font-size:13px;margin-bottom:3px;">Configuração</div>
+        <p class="jt-hint" style="margin-bottom:12px;">Fica salvo só neste computador. Normalmente você só precisa do link da planilha.</p>
+
+        <div class="jt-stack">
+          <div>
+            <label class="jt-lbl" for="cfg-url">Link da sua planilha do Feishu</label>
+            <input id="cfg-url" class="jt-inp" autocomplete="off" placeholder="https://…feishu.cn/wiki/…?table=tbl…" value="${est(local.urlPlanilha)}">
+            <div id="cfg-url-info" class="jt-hint" style="margin-top:6px;min-height:14px;">${escaparHtml(resumoPlanilhaAtual())}</div>
+          </div>
+
+          <details class="jt-adv">
+            <summary>Opções avançadas ▾</summary>
+            <div class="jt-stack">
+              <div>
+                <label class="jt-lbl" for="cfg-secret">App Secret <span style="text-transform:none;font-weight:400;">(vazio = padrão)</span></label>
+                <input id="cfg-secret" class="jt-inp" type="password" autocomplete="off" placeholder="usando o padrão do script" value="${est(local.appSecret)}">
+              </div>
+              <div>
+                <label class="jt-lbl" for="cfg-appid">App ID</label>
+                <input id="cfg-appid" class="jt-inp" autocomplete="off" placeholder="${escaparHtml(CONFIG_PADRAO.feishu.appId)}" value="${est(local.appId)}">
+              </div>
+              <div>
+                <label class="jt-lbl" for="cfg-cpf-col">Coluna de CPF na planilha</label>
+                <input id="cfg-cpf-col" class="jt-inp" autocomplete="off" placeholder="${escaparHtml(CONFIG_PADRAO.cpfFieldName)}" value="${est(local.cpfFieldName)}">
+              </div>
+              <div>
+                <label class="jt-lbl" for="cfg-tableid">table_id <span style="text-transform:none;font-weight:400;">(se o link não tiver ?table=)</span></label>
+                <input id="cfg-tableid" class="jt-inp" autocomplete="off" placeholder="tbl…" value="${est(local.tableIdManual)}">
+              </div>
+            </div>
+          </details>
+
+          <button id="cfg-salvar" class="jt-btn jt-btn-ok">Salvar</button>
+          <button id="cfg-cancelar" class="jt-btn jt-btn-ghost">Voltar sem salvar</button>
+          <button id="cfg-limpar" class="jt-btn jt-btn-ghost" style="color:${COR.erro};">Apagar ajustes deste computador</button>
+        </div>
+      `;
+      corpo.style.display = 'none';
+      configTela.style.display = 'block';
+
+      const campoUrl = configTela.querySelector('#cfg-url');
+      const infoUrl = configTela.querySelector('#cfg-url-info');
+      campoUrl.addEventListener('input', () => {
+        const t = extrairTokensDaUrlFeishu(campoUrl.value);
+        if (!campoUrl.value.trim()) {
+          infoUrl.textContent = resumoPlanilhaAtual();
+          infoUrl.style.color = '#666';
+        } else if (t.appToken || t.wikiNodeToken) {
+          infoUrl.textContent = `OK — ${t.appToken ? 'link de Base' : 'link de Wiki'} reconhecido${t.tableId ? ', tabela ' + t.tableId : ' (faltou o ?table= — preencha o table_id nas opções avançadas)'}`;
+          infoUrl.style.color = t.tableId ? '#1a7d3a' : '#b45309';
+        } else {
+          infoUrl.textContent = 'Não reconheci esse link. Cole a URL completa da Base ou da Wiki do Feishu.';
+          infoUrl.style.color = '#c0392b';
+        }
+      });
+
+      configTela.querySelector('#cfg-cancelar').onclick = fecharConfiguracao;
+
+      configTela.querySelector('#cfg-salvar').onclick = () => {
+        const url = configTela.querySelector('#cfg-url').value.trim();
+        const tokens = extrairTokensDaUrlFeishu(url);
+        const tableIdManual = configTela.querySelector('#cfg-tableid').value.trim();
+        salvarConfigLocal({
+          appSecret: configTela.querySelector('#cfg-secret').value.trim(),
+          appId: configTela.querySelector('#cfg-appid').value.trim(),
+          cpfFieldName: configTela.querySelector('#cfg-cpf-col').value.trim(),
+          urlPlanilha: url,
+          appToken: tokens.appToken,
+          wikiNodeToken: tokens.wikiNodeToken,
+          tableIdManual,
+          tableId: tableIdManual || tokens.tableId,
+        });
+        fecharConfiguracao();
+        atualizarEstadoConfig();
+        status(configEstaCompleta()
+          ? 'Configuração salva. Pode buscar o CPF.'
+          : 'Salvo, mas ainda falta App Secret (avançado) e/ou link da planilha.',
+        configEstaCompleta() ? '#1a7d3a' : '#b45309');
+      };
+
+      configTela.querySelector('#cfg-limpar').onclick = () => {
+        if (!confirm('Apagar os ajustes deste computador e voltar tudo ao padrão do script?')) return;
+        limparConfigLocal();
+        fecharConfiguracao();
+        atualizarEstadoConfig();
+        status('Ajustes apagados. Voltou ao padrão do script.', '#b45309');
+      };
+    }
+
+    function fecharConfiguracao() {
+      configTela.style.display = 'none';
+      corpo.style.display = ''; // volta ao display:flex do CSS
+    }
+
+    // Habilita/desabilita a busca conforme a configuração está completa ou não.
+    function atualizarEstadoConfig() {
+      const ok = configEstaCompleta();
+      btnBuscar.title = ok ? '' : 'Abra o botão ⚙️ e confira o link da planilha (e o App Secret em Opções avançadas)';
+      setOcupado(ocupado); // reavalia disabled/opacity/cursor dos botões
+    }
+
+    // Está tudo pronto, mas ainda na planilha padrão do script e ninguém colou
+    // uma URL na ⚙️? Dá um toque discreto (não bloqueia nada).
+    function usandoPlanilhaPadrao() {
+      return !lerConfigLocal().urlPlanilha
+        && CONFIG.feishu.wikiNodeToken === CONFIG_PADRAO.feishu.wikiNodeToken
+        && CONFIG.feishu.appToken === CONFIG_PADRAO.feishu.appToken;
+    }
+
+    atualizarEstadoConfig();
+    if (!configEstaCompleta()) {
+      abrirConfiguracao();
+      status('Abra o botão ⚙️ e confira a configuração.', '#b45309');
+    } else {
+      campoCpf.focus();
+      if (usandoPlanilhaPadrao()) {
+        status('Usando a planilha padrão do script. Se a sua for outra, ajuste no botão ⚙️.', '#666');
+      }
+    }
+
     btnBuscar.onclick = async () => {
-      const cpf = campoCpf.value;
-      if (!cpf) return status('Digite um CPF.', '#c8102e');
-      status('Buscando...');
-      btnBuscar.disabled = true;
-      btnBuscar.textContent = 'Buscando...';
+      if (ocupado) return;
+      if (!configEstaCompleta()) {
+        abrirConfiguracao();
+        return status('Confira a configuração primeiro (botão ⚙️).', '#c0392b');
+      }
+      const cpf = apenasDigitos(campoCpf.value);
+      if (cpf.length !== 11) return status('Digite os 11 dígitos do CPF.', '#c8102e');
+
+      // Novo CPF: descarta os arquivos baixados do motorista anterior (memória)
+      // e esconde a prévia antiga enquanto busca.
+      cacheAnexosBaixados.clear();
+      cacheImagensConvertidas.clear();
+      dadosAtuais = null;
+      anexosAtuais = null;
+      els.preencher.style.display = 'none';
+      els.preview.style.display = 'none';
+      els.docsBar.style.display = 'none';
+      els.imagemComentario.style.display = 'none';
+
+      setOcupado(true);
+      status('Buscando na Base…', 'neutro', { spin: true });
+      btnBuscar.textContent = 'Buscando…';
+      let achou = false;
       try {
         const resultado = await buscarMotoristaPorCpf(cpf);
         if (!resultado) {
           status('CPF não encontrado na Base.', '#c0392b');
-          document.getElementById('jt-preencher').style.display = 'none';
           return;
         }
         const { dados, anexos } = resultado;
         dados.chavePix = normalizarChavePix(dados.chavePix, dados.tipoPix);
 
-        let avisoCnae = '';
-        if (dados.cnpj) {
-          status('Encontrado na Base. Consultando CNPJ na Receita...');
-          try {
-            const cnpjInfo = await buscarDadosCnpj(dados.cnpj);
-            if (cnpjInfo) {
-              dados.razaoSocial = cnpjInfo.razaoSocial;
-              dados.nomeFantasia = cnpjInfo.nomeFantasia;
-              dados.endereco = cnpjInfo.endereco;
-              dados.bairro = cnpjInfo.bairro;
-              dados.cep = cnpjInfo.cep;
-              // Inscrição Municipal e Estadual: neste processo, sempre o próprio CNPJ.
-              dados.inscricaoMunicipal = dados.cnpj;
-              dados.inscricaoEstadual = dados.cnpj;
-              if (!cnpjInfo.endereco) {
-                console.warn('A Receita não retornou logradouro/número pra este CNPJ — "Endereço da empresa" ficará em branco.');
-              }
-              avisoCnae = cnpjInfo.cnaeAceito
-                ? `<div style="margin-top:6px; color:#1a7d3a;">CNAE aceito (${cnpjInfo.cnaePrincipal})</div>`
-                : `<div style="margin-top:6px; color:#c0392b; font-weight:600;">CNAE não é 5320-2/02 nem 4930-2/01 (${cnpjInfo.cnaePrincipal}) — não aprovar conforme o manual</div>`;
-              if (cnpjInfo.situacaoCadastral && cnpjInfo.situacaoCadastral.toUpperCase() !== 'ATIVA') {
-                avisoCnae += `<div style="margin-top:2px; color:#c0392b;">Situação cadastral: ${cnpjInfo.situacaoCadastral} (deveria ser ATIVA)</div>`;
-              }
-            }
-          } catch (e) {
-            avisoCnae = `<div style="margin-top:6px; color:#c0392b;">Não deu pra consultar o CNPJ: ${e.message}</div>`;
+        // CNPJ (Receita) e OCR do comprovante bancário não dependem um do outro
+        // — rodam ao mesmo tempo com Promise.all. Isso corta o tempo de espera
+        // quase pela metade quando os dois casos acontecem juntos (motorista PJ
+        // com comprovante bancário anexado).
+        const temComprovante = !!(anexos.comprovanteBancario && anexos.comprovanteBancario.length);
+        const etapas = [dados.cnpj && 'consultando CNPJ', temComprovante && 'lendo o comprovante'].filter(Boolean);
+        if (etapas.length) status(`Encontrado — ${etapas.join(' e ')}…`, 'neutro', { spin: true });
+        else status('Encontrado na Base.', 'ok');
+
+        const alertas = [];
+        const promessaCnpj = dados.cnpj
+          ? buscarDadosCnpj(dados.cnpj).catch((e) => {
+              alertas.push({ tom: 'erro', texto: `Não consegui consultar o CNPJ: ${e.message}` });
+              return null;
+            })
+          : Promise.resolve(null);
+        const promessaBancaria = lerComprovanteBancario(anexos, null);
+
+        const [cnpjInfo, leituraBancaria] = await Promise.all([promessaCnpj, promessaBancaria]);
+
+        if (cnpjInfo) {
+          dados.razaoSocial = cnpjInfo.razaoSocial;
+          dados.nomeFantasia = cnpjInfo.nomeFantasia;
+          dados.endereco = cnpjInfo.endereco;
+          dados.bairro = cnpjInfo.bairro;
+          dados.cep = cnpjInfo.cep;
+          // Inscrição Municipal e Estadual: neste processo, sempre o próprio CNPJ.
+          dados.inscricaoMunicipal = dados.cnpj;
+          dados.inscricaoEstadual = dados.cnpj;
+
+          if (cnpjInfo.cnaePrincipal) {
+            alertas.push(cnpjInfo.cnaeAceito
+              ? { tom: 'ok', texto: `CNAE aceito — ${cnpjInfo.cnaePrincipal}` }
+              : { tom: 'erro', texto: `CNAE não é 5320-2/02 nem 4930-2/01 (${cnpjInfo.cnaePrincipal}). Não aprovar (manual).` });
+          } else {
+            alertas.push({ tom: 'warn', texto: 'CNAE não veio — confira na Receita antes de aprovar.' });
+          }
+          if (cnpjInfo.situacaoCadastral && cnpjInfo.situacaoCadastral.toUpperCase() !== 'ATIVA') {
+            alertas.push({ tom: 'erro', texto: `Situação cadastral: ${cnpjInfo.situacaoCadastral} (deveria ser ATIVA).` });
+          }
+          if (!cnpjInfo.endereco) {
+            console.warn('Receita não retornou logradouro/número — "Endereço da empresa" fica em branco.');
+            alertas.push({ tom: 'warn', texto: 'Endereço da empresa não veio — digite à mão.' });
+          }
+          if (cnpjInfo.fonteUsada && cnpjInfo.fonteUsada !== 'BrasilAPI') {
+            alertas.push({ tom: 'info', texto: `CNPJ consultado via ${cnpjInfo.fonteUsada}.` });
           }
         }
 
-        let avisoBancario = '';
-        const leituraBancaria = await lerComprovanteBancario(anexos, status);
         if (leituraBancaria.motivo === 'pdf') {
-          avisoBancario = '<div style="margin-top:6px; color:#666;">Comprovante bancário é PDF — abri numa aba pra você copiar banco/agência/conta à mão.</div>';
+          alertas.push({ tom: 'info', texto: 'Comprovante em PDF — abri numa aba pra você copiar banco/agência/conta.' });
         } else if (leituraBancaria.motivo === 'erro') {
-          avisoBancario = `<div style="margin-top:6px; color:#c0392b;">Não deu pra ler o comprovante bancário: ${leituraBancaria.erro}</div>`;
+          alertas.push({ tom: 'erro', texto: `Não deu pra ler o comprovante: ${leituraBancaria.erro}` });
         } else if (Object.keys(leituraBancaria.extraido).length) {
           Object.assign(dados, leituraBancaria.extraido);
-          avisoBancario = '<div style="margin-top:6px; color:#b45309;">Banco/agência/conta lidos do comprovante por OCR — confira antes de enviar, a leitura pode variar.</div>';
-        } else if (anexos.comprovanteBancario) {
-          avisoBancario = '<div style="margin-top:6px; color:#c0392b;">Não consegui ler nada útil no comprovante bancário — preencha manualmente (veja o texto bruto no console, F12).</div>';
+          alertas.push({ tom: 'warn', texto: 'Banco/agência/conta vieram do OCR — confira antes de enviar.' });
+        } else if (temComprovante) {
+          alertas.push({ tom: 'erro', texto: 'Não li o comprovante — digite os dados bancários à mão (texto bruto no F12).' });
         }
         if (leituraBancaria.textoBruto) {
           console.log('Texto bruto lido do comprovante bancário (OCR):\n' + leituraBancaria.textoBruto);
@@ -1046,69 +2116,79 @@
 
         dadosAtuais = dados;
         anexosAtuais = anexos;
-        const preview = document.getElementById('jt-preview');
-        preview.style.display = 'block';
-
-        // 3 botões fixos, nessa ordem: comprovante de residência, CNH, PIS —
-        // cada um abre só o documento dele, rápido (aba já abre no clique).
-        const DOCUMENTOS_RAPIDOS = [
-          { chave: 'comprovanteResidencia', rotulo: 'Comprovante de residência' },
-          { chave: 'documentoMotorista', rotulo: 'CNH' },
-          { chave: 'comprovantePisOuMei', rotulo: 'PIS' },
-        ];
-        const botoesDocumentos = DOCUMENTOS_RAPIDOS
-          .filter(({ chave }) => anexos[chave] && anexos[chave].length)
-          .map(({ chave, rotulo }) => `<button class="jt-ver-doc" data-chave="${chave}"
-              style="${ESTILO_BOTAO_SECUNDARIO('#555')} margin-top:4px;">${rotulo}</button>`)
-          .join('');
-
-        preview.innerHTML = Object.entries(dados)
-          .filter(([, v]) => v)
-          .map(([k, v]) => `<div><b>${k}</b>: ${v}</div>`)
-          .join('') + avisoCnae + avisoBancario + (botoesDocumentos
-            ? `<div style="margin-top:8px;">${botoesDocumentos}</div>`
-            : '<div style="margin-top:6px; color:#b45309;">Nenhum documento anexado encontrado na Base.</div>');
-
-        preview.querySelectorAll('.jt-ver-doc').forEach((btn) => {
-          btn.onclick = () => abrirAnexo(anexosAtuais[btn.dataset.chave][0]);
-        });
-
-        status('Encontrado. Confira os dados acima antes de preencher.', '#1a7d3a');
-        document.getElementById('jt-preencher').style.display = 'block';
+        const { preview, docs } = montarPreview(dados, alertas, anexos);
+        els.preview.innerHTML = preview;
+        els.preview.classList.add('jt-colapsado'); // começa recolhida; clique no cabeçalho abre
+        els.preview.style.display = 'flex';
+        els.docsBar.innerHTML = docs;
+        els.docsBar.style.display = docs ? 'flex' : 'none';
+        els.imagemComentario.style.display = 'block';
+        els.preencher.style.display = 'block';
+        status(els.auto.checked
+          ? 'Encontrado — preenchendo…'
+          : 'Encontrado. Abra "DADOS ENCONTRADOS" pra conferir, depois clique em Preencher.', 'ok');
+        achou = true;
       } catch (e) {
         status('Erro: ' + e.message, '#c0392b');
       } finally {
-        btnBuscar.disabled = false;
         btnBuscar.textContent = 'Buscar na Base';
+        setOcupado(false);
+      }
+
+      // Modo automático: com a busca terminada e o cadeado liberado, já
+      // preenche o formulário e cola o Código Município. Você só revisa e Envia.
+      if (achou && els.auto.checked && dadosAtuais) {
+        await executarPreenchimento();
+        executarColarCodigo(true);
       }
     };
 
-    document.getElementById('jt-preencher').onclick = async () => {
-      if (!dadosAtuais) return;
-      status('Preenchendo...');
+    async function executarPreenchimento() {
+      if (ocupado || !dadosAtuais) return;
+      setOcupado(true);
+      els.preencher.textContent = 'Preenchendo…';
+      status('Preenchendo o formulário…', 'neutro', { spin: true });
       try {
-        const resultado = await preencherFormulario(dadosAtuais, anexosAtuais, (msg) => status(msg));
-        if (!resultado) return;
-        status(`Preenchidos: ${resultado.preenchidos.length} | Não encontrados: ${resultado.naoEncontrados.length}`,
-          resultado.naoEncontrados.length ? '#b45309' : '#1a7d3a');
-        if (resultado.naoEncontrados.length) {
+        const resultado = await preencherFormulario(dadosAtuais, anexosAtuais, (msg) => status(msg, 'neutro', { spin: true }));
+        if (resultado.erro) {
+          status(resultado.erro, '#c0392b');
+          return;
+        }
+        const faltou = resultado.naoEncontrados.length;
+        if (faltou) {
           console.warn('Campos/anexos não encontrados no formulário:', resultado.naoEncontrados);
         }
-        alert(`Preenchimento feito: ${resultado.preenchidos.length} campo(s) preenchido(s), ${resultado.naoEncontrados.length} não encontrado(s) (veja o console). REVISE tudo antes de clicar em Enviar.`);
-        // Prévia e botões de documentos continuam visíveis de propósito —
-        // você ainda vai revisar e pode precisar reabrir CNH/comprovante
-        // antes de clicar em Enviar no Weaver. Limpa só ao buscar o próximo CPF.
+        status(
+          `${resultado.preenchidos.length} campo(s) preenchido(s)${faltou ? `, ${faltou} não (F12)` : ''}. REVISE TUDO antes de Enviar.`,
+          faltou ? 'warn' : 'ok',
+        );
       } catch (e) {
         console.error('Erro ao preencher:', e);
-        status('Erro ao preencher: ' + e.message, '#c0392b');
-        alert('Deu erro ao preencher: ' + e.message + ' (detalhes no console, F12)');
+        status('Erro ao preencher: ' + e.message + ' (detalhes no F12)', '#c0392b');
+      } finally {
+        els.preencher.textContent = 'Preencher formulário';
+        setOcupado(false);
       }
-    };
+    }
+    els.preencher.onclick = executarPreenchimento;
 
-    document.getElementById('jt-imagem-comentario').onclick = () => {
+    function executarColarCodigo(auto) {
       const ok = colarImagemNoComentario(IMAGEM_CODIGO_MUNICIPIO_BASE64);
-      status(ok ? 'Imagem colada nos Comentários.' : 'Não deu certo — veja o console (F12).', ok ? '#1a7d3a' : '#c0392b');
-    };
+      // O botão continua na tela mesmo depois de colar (pode precisar colar de novo).
+      if (auto) {
+        // no modo automático o preenchimento já deu o status "REVISE" — só
+        // avisa se o Código Município NÃO entrou.
+        if (!ok) status('Preenchido, mas NÃO colei o Código Município — clique no botão. E REVISE tudo.', 'warn');
+      } else {
+        status(
+          ok ? 'Código Município colado nos Comentários.'
+            : 'Não colei o Código Município — o campo de Comentários pode não ter carregado (F12).',
+          ok ? 'ok' : 'erro',
+        );
+      }
+      return ok;
+    }
+    els.imagemComentario.onclick = () => { if (!ocupado) executarColarCodigo(false); };
 
   }
 
